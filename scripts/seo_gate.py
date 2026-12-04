@@ -14,12 +14,12 @@ Supports four target modes:
 
 Evaluates 6 deterministic SEO risk gates:
 
-  1. page_budget           — Interactive tool/game page prose cap & pseudo-academic bloat; thin content check
+  1. page_budget           — Interactive tool/game page prose cap, CSR empty-shell floor & pseudo-academic bloat; thin content check
   2. payload_bloat         — Oversized static HTML payload (>250 KB) & low text-to-HTML ratio
   3. template_overlap      — Pairwise 5-gram containment across sitemap pages (catches template farms/duplication)
   4. intent_cannibalization— Cross-type twin pages competing for the same head topic (e.g. /mode/ vs /modes/mode/)
-  5. index_hygiene         — Sitemap vs HTTP 200/redirect/noindex/canonical/missing-file/duplicate-title/orphan checks
-  6. onpage_tdh_intent     — Multi-H1, TDH length & primary keyword placement, keyword density guard, synonym coverage
+  5. index_hygiene         — Sitemap vs HTTP 200/redirect/robots.txt/noindex/X-Robots-Tag/nosnippet/JSON-LD/canonical/<main>/img-alt/duplicate-title/orphan checks
+  6. onpage_tdh_intent     — Multi-H1, TDH length & primary keyword placement, keyword density guard, synonym sub-intent hints
 
 Execution modes:
   - Default (--strict):    exit 1 if any RED finding exists
@@ -59,6 +59,8 @@ from urllib.parse import urljoin, urlparse
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "tool_words_min_red": 40,
+    "tool_words_min_warn": 80,
     "tool_words_warn": 1200,
     "tool_words_red": 2000,
     "content_words_warn": 350,
@@ -80,6 +82,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "keyword_density_warn": 2.5,
     "keyword_density_red": 3.5,
     "keyword_min_occurrences": 1,
+    "strict_synonyms": False,
+    "check_img_alt": True,
+    "allow_nosnippet_paths": [],
     "page_keywords": {},
     "tool_paths": [],
     "content_paths": [],
@@ -142,8 +147,16 @@ class PageRecord:
     headings: list[str] = field(default_factory=list)
     canonical: str = ""
     robots: str = ""
+    x_robots_tags: list[str] = field(default_factory=list)
     noindex: bool = False
+    noindex_source: str = ""
+    nosnippet: bool = False
+    nosnippet_reason: str = ""
+    main_container_nosnippet_tags: list[str] = field(default_factory=list)
     schema_types: list[str] = field(default_factory=list)
+    jsonld_errors: list[str] = field(default_factory=list)
+    has_main: bool = False
+    main_imgs_missing_alt: int = 0
     has_interactive_widget: bool = False
     has_article_tag: bool = False
     page_type: str = "content"  # tool | content | hub | legal
@@ -210,7 +223,11 @@ class StaticPageParser(HTMLParser):
 
         self.has_main = False
         self.has_article = False
+        self.article_count = 0
         self.has_interactive_in_main = False
+        self.main_container_nosnippet_tags: list[str] = []
+        self.article_nosnippet_count = 0
+        self.main_imgs_missing_alt = 0
 
         self.main_text_chunks: list[str] = []
         self.body_text_chunks: list[str] = []
@@ -237,6 +254,8 @@ class StaticPageParser(HTMLParser):
 
         if tag == "body":
             self._in_body = True
+            if "data-nosnippet" in attr_map:
+                self.main_container_nosnippet_tags.append("body")
         elif tag == "title":
             self._in_title = True
         elif tag == "meta":
@@ -256,9 +275,14 @@ class StaticPageParser(HTMLParser):
         elif tag == "main":
             self.has_main = True
             self._main_depth += 1
+            if "data-nosnippet" in attr_map:
+                self.main_container_nosnippet_tags.append("main")
         elif tag == "article":
             if self._main_depth > 0 or not self.has_main:
                 self.has_article = True
+                self.article_count += 1
+                if "data-nosnippet" in attr_map:
+                    self.article_nosnippet_count += 1
             self._article_depth += 1
         elif tag in ("nav", "header", "footer"):
             self._nav_depth += 1
@@ -287,6 +311,13 @@ class StaticPageParser(HTMLParser):
                     # Ignore generic site search inputs if outside main
                     if self._main_depth > 0:
                         self.has_interactive_in_main = True
+            if tag == "img" and self._main_depth > 0 and self._nav_tag_depth == 0:
+                is_decorative = (
+                    attr_map.get("aria-hidden", "").lower() == "true"
+                    or attr_map.get("role", "").lower() in ("presentation", "none")
+                )
+                if not is_decorative and "alt" not in attr_map:
+                    self.main_imgs_missing_alt += 1
 
         if tag in self.VOID_TAGS:
             # Void tags don't have closing tags
@@ -450,8 +481,9 @@ def discover_sitemap_urls(dist_dir: Path, explicit_sitemap: Path | None = None) 
     return unique
 
 
-def extract_schema_types(blobs: list[str]) -> list[str]:
+def parse_jsonld_blobs(blobs: list[str]) -> tuple[list[str], list[str]]:
     types: list[str] = []
+    errors: list[str] = []
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
@@ -466,13 +498,177 @@ def extract_schema_types(blobs: list[str]) -> list[str]:
             for item in node:
                 walk(item)
 
-    for raw in blobs:
+    for idx, raw in enumerate(blobs, start=1):
+        stripped = raw.strip()
+        if not stripped:
+            errors.append(f"block #{idx}: empty JSON-LD script")
+            continue
         try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            errors.append(f"block #{idx}: {exc.msg} (line {exc.lineno}, col {exc.colno})")
             continue
         walk(data)
-    return list(dict.fromkeys(types))
+    return list(dict.fromkeys(types)), errors
+
+
+def extract_schema_types(blobs: list[str]) -> list[str]:
+    types, _ = parse_jsonld_blobs(blobs)
+    return types
+
+
+_ROBOTS_PARAMETERIZED_DIRECTIVES = frozenset(
+    {"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"}
+)
+
+
+def parse_google_robots_directives(
+    meta_robots: str,
+    x_robots_tags: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Evaluate HTML meta robots/googlebot and HTTP X-Robots-Tag headers for Google Search
+    and Search generative AI (AI Overviews / AI Mode) snippet eligibility.
+
+    Non-Google bot headers (e.g. bingbot, google-extended, googleother) are ignored
+    because Google confirms they do not block Google Search / AI Overviews indexing or grounding.
+    """
+    sources: list[tuple[str, str]] = []
+    if meta_robots.strip():
+        sources.append(("meta", meta_robots))
+
+    for raw_header in x_robots_tags or []:
+        text = raw_header.strip()
+        if not text:
+            continue
+        # Check optional leading "<user-agent>: <directives>" prefix in X-Robots-Tag
+        m = re.match(r"^([a-zA-Z0-9_-]+)\s*:\s*(.*)$", text)
+        if m and m.group(1).lower() not in _ROBOTS_PARAMETERIZED_DIRECTIVES:
+            bot = m.group(1).lower()
+            if bot not in ("googlebot", "all"):
+                continue
+            text = m.group(2).strip()
+        if text:
+            sources.append(("X-Robots-Tag", text))
+
+    noindex_sources: list[str] = []
+    nosnippet_reasons: list[str] = []
+
+    for src_label, directive_str in sources:
+        for part in directive_str.split(","):
+            token = re.sub(r"\s+", " ", part.strip().lower())
+            if not token:
+                continue
+            if token in ("noindex", "none"):
+                if src_label not in noindex_sources:
+                    noindex_sources.append(src_label)
+            elif token == "nosnippet":
+                reason = f"{src_label} nosnippet"
+                if reason not in nosnippet_reasons:
+                    nosnippet_reasons.append(reason)
+            else:
+                ms = re.match(r"^max-snippet\s*:\s*(-?\d+)$", token)
+                if ms and int(ms.group(1)) == 0:
+                    reason = f"{src_label} max-snippet:0"
+                    if reason not in nosnippet_reasons:
+                        nosnippet_reasons.append(reason)
+
+    return {
+        "noindex": bool(noindex_sources),
+        "noindex_source": ", ".join(noindex_sources),
+        "nosnippet": bool(nosnippet_reasons),
+        "nosnippet_reason": ", ".join(nosnippet_reasons),
+    }
+
+
+def _compile_robots_pattern(pattern: str) -> re.Pattern[str]:
+    anchored_end = pattern.endswith("$")
+    body = pattern[:-1] if anchored_end else pattern
+    escaped = ".*".join(re.escape(part) for part in body.split("*"))
+    regex = f"^{escaped}$" if anchored_end else f"^{escaped}"
+    return re.compile(regex)
+
+
+def parse_robots_rules_for_googlebot(robots_txt: str) -> tuple[str, list[tuple[str, str, re.Pattern[str]]]]:
+    """
+    Parse robots.txt per RFC 9309 / Google spec and return the effective rule group for Googlebot.
+    Googlebot follows explicit `User-agent: Googlebot` groups exclusively when present, otherwise `*`.
+    Groups for `Google-Extended`, `GoogleOther`, etc. do not affect Google Search or AI Overviews.
+    """
+    rules_by_agent: dict[str, list[tuple[str, str]]] = {}
+    current_agents: list[str] = []
+    in_rules = False
+
+    cleaned = robots_txt.lstrip("\ufeff")
+    for raw_line in cleaned.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            in_rules = False
+            continue
+        if ":" not in line:
+            continue
+        field_name, value = line.split(":", 1)
+        key = field_name.strip().lower()
+        val = value.strip()
+
+        if key == "user-agent":
+            agent = val.lower()
+            if in_rules:
+                current_agents = [agent]
+                in_rules = False
+            else:
+                current_agents.append(agent)
+            rules_by_agent.setdefault(agent, [])
+        elif key in ("allow", "disallow") and current_agents:
+            in_rules = True
+            if not val:
+                # Empty Disallow means allow all; still registers the group as active.
+                continue
+            for agent in current_agents:
+                rules_by_agent[agent].append((key, val))
+
+    if "googlebot" in rules_by_agent:
+        agent_used = "googlebot"
+        raw_rules = rules_by_agent["googlebot"]
+    elif "*" in rules_by_agent:
+        agent_used = "*"
+        raw_rules = rules_by_agent["*"]
+    else:
+        return "", []
+
+    compiled = [(directive, pat, _compile_robots_pattern(pat)) for directive, pat in raw_rules]
+    return agent_used, compiled
+
+
+def is_path_blocked_by_robots(
+    url_or_path: str,
+    compiled_rules: list[tuple[str, str, re.Pattern[str]]],
+) -> str | None:
+    """
+    Evaluate whether a URL path is disallowed under Google's longest-match robots.txt precedence.
+    Returns the matching Disallow pattern if blocked, else None.
+    """
+    if not compiled_rules:
+        return None
+    parsed = urlparse(url_or_path)
+    target = parsed.path or "/"
+    if not target.startswith("/"):
+        target = "/" + target
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    best_len = -1
+    best_directive = "allow"
+    best_pattern = ""
+    for directive, pat, regex in compiled_rules:
+        if regex.search(target):
+            pat_len = len(pat)
+            if pat_len > best_len or (pat_len == best_len and directive == "allow"):
+                best_len = pat_len
+                best_directive = directive
+                best_pattern = pat
+
+    return best_pattern if best_directive == "disallow" else None
 
 
 def tokenize_words(text: str) -> list[str]:
@@ -570,7 +766,7 @@ def _fetch_url(
     opener: urllib.request.OpenerDirector,
     url: str,
     timeout: float = 15.0,
-) -> tuple[int | None, str, bytes, str]:
+) -> tuple[int | None, str, bytes, str, list[str]]:
     req = urllib.request.Request(
         url,
         headers={
@@ -583,15 +779,17 @@ def _fetch_url(
             status = getattr(resp, "status", None) or resp.getcode()
             final_url = resp.geturl()
             body = resp.read()
-            return status, final_url, body, ""
+            x_robots = list(resp.headers.get_all("X-Robots-Tag") or []) if resp.headers else []
+            return status, final_url, body, "", x_robots
     except urllib.error.HTTPError as e:
         try:
             body = e.read()
         except Exception:
             body = b""
-        return e.code, getattr(e, "url", url) or url, body, f"HTTP {e.code}"
+        x_robots = list(e.headers.get_all("X-Robots-Tag") or []) if getattr(e, "headers", None) else []
+        return e.code, getattr(e, "url", url) or url, body, f"HTTP {e.code}", x_robots
     except Exception as e:
-        return None, url, b"", str(e)
+        return None, url, b"", str(e), []
 
 
 def discover_remote_sitemap_urls(
@@ -624,7 +822,7 @@ def discover_remote_sitemap_urls(
         if fetch_target in visited:
             return False
         visited.add(fetch_target)
-        status, _, body, _ = _fetch_url(opener, fetch_target, timeout=timeout)
+        status, _, body, _, _ = _fetch_url(opener, fetch_target, timeout=timeout)
         if status != 200 or not body:
             return False
         try:
@@ -653,7 +851,7 @@ def discover_remote_sitemap_urls(
 
     # Try robots.txt Sitemap directives if standard paths missed
     if not urls and not explicit_sitemap:
-        status, _, body, _ = _fetch_url(opener, f"{base}/robots.txt", timeout=timeout)
+        status, _, body, _, _ = _fetch_url(opener, f"{base}/robots.txt", timeout=timeout)
         if status == 200 and body:
             for line in body.decode("utf-8", errors="replace").splitlines():
                 m = re.match(r"^\s*Sitemap:\s*(\S+)", line, re.I)
@@ -664,7 +862,7 @@ def discover_remote_sitemap_urls(
     if not urls:
         home_url = f"{base}/"
         urls.append(home_url)
-        status, _, body, _ = _fetch_url(opener, home_url, timeout=timeout)
+        status, _, body, _, _ = _fetch_url(opener, home_url, timeout=timeout)
         if status == 200 and body:
             parser = StaticPageParser()
             parser.feed(body.decode("utf-8", errors="replace"))
@@ -708,8 +906,18 @@ def _populate_record_from_html(
     rec.headings = parser.headings
     rec.canonical = parser.canonical
     rec.robots = parser.robots
-    rec.noindex = "noindex" in parser.robots.lower()
-    rec.schema_types = extract_schema_types(parser.jsonld_blobs)
+    robots_eval = parse_google_robots_directives(parser.robots, rec.x_robots_tags)
+    rec.noindex = bool(robots_eval["noindex"])
+    rec.noindex_source = str(robots_eval["noindex_source"])
+    rec.nosnippet = bool(robots_eval["nosnippet"])
+    rec.nosnippet_reason = str(robots_eval["nosnippet_reason"])
+    container_nosnippet = list(parser.main_container_nosnippet_tags)
+    if parser.article_count > 0 and parser.article_nosnippet_count == parser.article_count:
+        container_nosnippet.append("article")
+    rec.main_container_nosnippet_tags = list(dict.fromkeys(container_nosnippet))
+    rec.schema_types, rec.jsonld_errors = parse_jsonld_blobs(parser.jsonld_blobs)
+    rec.has_main = parser.has_main
+    rec.main_imgs_missing_alt = parser.main_imgs_missing_alt
     rec.has_interactive_widget = parser.has_interactive_in_main
     rec.has_article_tag = parser.has_article
 
@@ -753,7 +961,13 @@ def _populate_record_from_html(
     rec.five_grams = build_five_grams(main_word_list)
 
 
-def _evaluate_records(records: list[PageRecord], cfg: dict[str, Any]) -> list[Finding]:
+def _evaluate_records(
+    records: list[PageRecord],
+    cfg: dict[str, Any],
+    *,
+    sampled: bool = False,
+    robots_txt: str | None = None,
+) -> list[Finding]:
     # Compute inbound internal link counts
     by_path = {r.path: r for r in records}
     for src in records:
@@ -771,7 +985,7 @@ def _evaluate_records(records: list[PageRecord], cfg: dict[str, Any]) -> list[Fi
     findings.extend(_gate_payload_bloat(records, cfg))
     findings.extend(_gate_template_overlap(records, cfg))
     findings.extend(_gate_intent_cannibalization(records, cfg))
-    findings.extend(_gate_index_hygiene(records))
+    findings.extend(_gate_index_hygiene(records, cfg, sampled=sampled, robots_txt=robots_txt))
     findings.extend(_gate_onpage_tdh_intent(records, cfg))
 
     # Sort deterministically: RED first, then gate, then key
@@ -811,7 +1025,12 @@ def scan_site(
             _populate_record_from_html(rec, html_file.read_bytes(), site_hosts, cfg)
         records.append(rec)
 
-    return records, _evaluate_records(records, cfg)
+    robots_txt: str | None = None
+    robots_file = dist_dir / "robots.txt"
+    if robots_file.is_file():
+        robots_txt = robots_file.read_text(encoding="utf-8", errors="replace")
+
+    return records, _evaluate_records(records, cfg, robots_txt=robots_txt)
 
 
 def scan_live_site(
@@ -839,18 +1058,20 @@ def scan_live_site(
             site_hosts.add(h.lower())
 
     filtered_urls: list[tuple[str, str]] = []
+    truncated = False
     for u in sitemap_urls:
         path = normalize_path(u)
         if matches_any_pattern(path, ignore_patterns):
             continue
-        filtered_urls.append((u, path))
         if max_pages > 0 and len(filtered_urls) >= max_pages:
+            truncated = True
             break
+        filtered_urls.append((u, path))
 
     def fetch_one(item: tuple[str, str]) -> PageRecord:
         orig_url, path = item
         fetch_target = _rewrite_to_base_url(orig_url, base_url)
-        status, final_url, body, err = _fetch_url(opener, fetch_target, timeout=timeout)
+        status, final_url, body, err, x_robots = _fetch_url(opener, fetch_target, timeout=timeout)
         rec = PageRecord(
             path=path,
             url=orig_url,
@@ -858,6 +1079,7 @@ def scan_live_site(
             exists=(status == 200 and bool(body)),
             http_status=status,
             fetch_error=err,
+            x_robots_tags=x_robots,
         )
         if status == 200 and final_url:
             final_path = normalize_path(final_url)
@@ -871,7 +1093,12 @@ def scan_live_site(
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         records = list(pool.map(fetch_one, filtered_urls))
 
-    return records, _evaluate_records(records, cfg)
+    robots_txt: str | None = None
+    r_status, _, r_body, _, _ = _fetch_url(opener, f"{base_url.rstrip('/')}/robots.txt", timeout=timeout)
+    if r_status == 200 and r_body and not r_body.lstrip()[:16].lower().startswith((b"<!doctype", b"<html")):
+        robots_txt = r_body.decode("utf-8", errors="replace")
+
+    return records, _evaluate_records(records, cfg, sampled=truncated, robots_txt=robots_txt)
 
 
 def _resolve_internal_href(href: str, site_hosts: set[str]) -> str | None:
@@ -889,6 +1116,8 @@ def _resolve_internal_href(href: str, site_hosts: set[str]) -> str | None:
 
 def _gate_page_budget(records: list[PageRecord], cfg: dict[str, Any]) -> list[Finding]:
     findings: list[Finding] = []
+    tool_min_red = int(cfg.get("tool_words_min_red", 40))
+    tool_min_warn = int(cfg.get("tool_words_min_warn", 80))
     tool_warn = int(cfg["tool_words_warn"])
     tool_red = int(cfg["tool_words_red"])
     content_warn = int(cfg["content_words_warn"])
@@ -898,6 +1127,34 @@ def _gate_page_budget(records: list[PageRecord], cfg: dict[str, Any]) -> list[Fi
         if not r.exists or r.noindex or r.page_type == "legal":
             continue
         if r.page_type == "tool":
+            if tool_min_red > 0 and r.main_words < tool_min_red:
+                findings.append(
+                    Finding(
+                        gate="page_budget",
+                        severity="RED",
+                        key=f"page_budget:tool_empty_ssr:{r.path}",
+                        target=r.path,
+                        message=(
+                            f"Tool/game page renders only {r.main_words} visible words in initial HTML "
+                            f"(<{tool_min_red}) — CSR empty-shell or text-inaccessible risk for Search & AI grounding."
+                        ),
+                        metric={"main_words": r.main_words, "threshold": tool_min_red},
+                    )
+                )
+            elif tool_min_warn > 0 and r.main_words < tool_min_warn:
+                findings.append(
+                    Finding(
+                        gate="page_budget",
+                        severity="YELLOW",
+                        key=f"page_budget:tool_thin:{r.path}",
+                        target=r.path,
+                        message=(
+                            f"Tool/game page has only {r.main_words} visible words in initial HTML "
+                            f"(<{tool_min_warn}); add concise how-to/context text so Search & AI can understand the tool."
+                        ),
+                        metric={"main_words": r.main_words, "threshold": tool_min_warn},
+                    )
+                )
             if r.pseudo_academic_hits:
                 findings.append(
                     Finding(
@@ -1202,9 +1459,63 @@ def _gate_intent_cannibalization(records: list[PageRecord], cfg: dict[str, Any])
     return findings
 
 
-def _gate_index_hygiene(records: list[PageRecord]) -> list[Finding]:
+def _gate_index_hygiene(
+    records: list[PageRecord],
+    cfg: dict[str, Any] | None = None,
+    *,
+    sampled: bool = False,
+    robots_txt: str | None = None,
+) -> list[Finding]:
     findings: list[Finding] = []
+    cfg = cfg or {}
+    allow_nosnippet = cfg.get("allow_nosnippet_paths", [])
+    check_img_alt = bool(cfg.get("check_img_alt", True))
     titles_map: dict[str, list[str]] = defaultdict(list)
+
+    # Check robots.txt crawl blocks for Googlebot / * across sitemap URLs
+    if robots_txt:
+        agent_used, compiled_rules = parse_robots_rules_for_googlebot(robots_txt)
+        if compiled_rules:
+            blocked: list[tuple[str, str]] = []
+            for r in records:
+                matched_pat = is_path_blocked_by_robots(r.url or r.path, compiled_rules)
+                if matched_pat is not None:
+                    blocked.append((r.path, matched_pat))
+            if len(blocked) > 5:
+                sample = ", ".join(p for p, _ in blocked[:5])
+                patterns = sorted({pat for _, pat in blocked})
+                findings.append(
+                    Finding(
+                        gate="index_hygiene",
+                        severity="RED",
+                        key="index_hygiene:robots_blocked:sitewide",
+                        target=f"robots.txt ({len(blocked)}/{len(records)} URLs)",
+                        message=(
+                            f"robots.txt ({agent_used}) blocks {len(blocked)} sitemap URLs via "
+                            f"Disallow ({', '.join(patterns[:4])}); examples: {sample}."
+                        ),
+                        metric={
+                            "agent": agent_used,
+                            "blocked_count": len(blocked),
+                            "patterns": patterns,
+                        },
+                    )
+                )
+            else:
+                for b_path, b_pat in blocked:
+                    findings.append(
+                        Finding(
+                            gate="index_hygiene",
+                            severity="RED",
+                            key=f"index_hygiene:robots_blocked:{b_path}",
+                            target=b_path,
+                            message=(
+                                f"Sitemap URL is blocked from crawling by robots.txt "
+                                f"(User-agent: {agent_used}, Disallow: {b_pat})."
+                            ),
+                            metric={"agent": agent_used, "pattern": b_pat},
+                        )
+                    )
 
     for r in records:
         if not r.exists:
@@ -1245,16 +1556,61 @@ def _gate_index_hygiene(records: list[PageRecord]) -> list[Finding]:
             )
 
         if r.noindex:
+            src_desc = r.noindex_source or "meta"
             findings.append(
                 Finding(
                     gate="index_hygiene",
                     severity="RED",
                     key=f"index_hygiene:sitemap_noindex:{r.path}",
                     target=r.path,
-                    message="Contradictory signal: URL is in sitemap but renders meta robots noindex.",
+                    message=f"Contradictory signal: URL is in sitemap but emits noindex via {src_desc}.",
+                    metric={"source": src_desc},
                 )
             )
             continue
+
+        if r.nosnippet and not matches_any_pattern(r.path, allow_nosnippet):
+            findings.append(
+                Finding(
+                    gate="index_hygiene",
+                    severity="RED",
+                    key=f"index_hygiene:nosnippet:{r.path}",
+                    target=r.path,
+                    message=(
+                        f"Indexable sitemap URL blocks snippets ({r.nosnippet_reason}) — "
+                        "disqualifies page from Google Search snippets and AI Overviews / AI Mode grounding."
+                    ),
+                    metric={"reason": r.nosnippet_reason},
+                )
+            )
+
+        if r.main_container_nosnippet_tags and not matches_any_pattern(r.path, allow_nosnippet):
+            tags_str = ", ".join(f"<{t}>" for t in r.main_container_nosnippet_tags)
+            findings.append(
+                Finding(
+                    gate="index_hygiene",
+                    severity="RED",
+                    key=f"index_hygiene:main_data_nosnippet:{r.path}",
+                    target=r.path,
+                    message=(
+                        f"Primary content container ({tags_str}) carries data-nosnippet — "
+                        "excludes main text from Search snippets and AI Overviews grounding."
+                    ),
+                    metric={"tags": r.main_container_nosnippet_tags},
+                )
+            )
+
+        if r.jsonld_errors:
+            findings.append(
+                Finding(
+                    gate="index_hygiene",
+                    severity="RED",
+                    key=f"index_hygiene:invalid_jsonld:{r.path}",
+                    target=r.path,
+                    message=f"Malformed JSON-LD structured data ({'; '.join(r.jsonld_errors[:2])}).",
+                    metric={"errors": r.jsonld_errors},
+                )
+            )
 
         if not r.canonical:
             findings.append(
@@ -1301,7 +1657,36 @@ def _gate_index_hygiene(records: list[PageRecord]) -> list[Finding]:
                 )
             )
 
-        if r.path != "/" and r.page_type != "legal":
+        if not r.has_main and r.page_type != "legal":
+            findings.append(
+                Finding(
+                    gate="index_hygiene",
+                    severity="YELLOW",
+                    key=f"index_hygiene:no_main:{r.path}",
+                    target=r.path,
+                    message=(
+                        "Missing <main> semantic landmark — harder for Search/AI systems to distinguish "
+                        "main content from boilerplate."
+                    ),
+                )
+            )
+
+        if check_img_alt and r.main_imgs_missing_alt > 0 and r.page_type != "legal":
+            findings.append(
+                Finding(
+                    gate="index_hygiene",
+                    severity="YELLOW",
+                    key=f"index_hygiene:img_missing_alt:{r.path}",
+                    target=r.path,
+                    message=(
+                        f"{r.main_imgs_missing_alt} <img> tag(s) inside <main> lack an alt attribute "
+                        "(hurts Image SEO & AI/accessibility parsing; use alt='' for decorative images)."
+                    ),
+                    metric={"missing_alt_count": r.main_imgs_missing_alt},
+                )
+            )
+
+        if not sampled and r.path != "/" and r.page_type != "legal":
             if r.inbound_all_links == 0:
                 findings.append(
                     Finding(
@@ -1574,7 +1959,12 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
             missing = [s for s in synonyms if _count_phrase_occurrences(haystack, s.lower()) == 0]
             if missing:
                 miss_ratio = len(missing) / len(synonyms)
-                sev = "RED" if (len(synonyms) >= 2 and miss_ratio >= 0.5 and not protect_tdh) else "YELLOW"
+                strict_synonyms = bool(cfg.get("strict_synonyms", False))
+                sev = (
+                    "RED"
+                    if (strict_synonyms and len(synonyms) >= 2 and miss_ratio >= 0.5 and not protect_tdh)
+                    else "YELLOW"
+                )
                 findings.append(
                     Finding(
                         gate="onpage_tdh_intent",
@@ -1920,7 +2310,7 @@ def _stop_local_server(proc: subprocess.Popen[str] | None) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=(
-            "5-gate pre-release SEO traffic-light scanner for tool & game sites "
+            "6-gate pre-release SEO traffic-light scanner for tool & game sites "
             "(Astro/static --dist, live --base-url, auto --project, or temporary --serve-cmd)."
         )
     )

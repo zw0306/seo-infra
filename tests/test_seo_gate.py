@@ -520,15 +520,378 @@ class TestSeoGate(unittest.TestCase):
 
             # Clean page has zero Gate 6 findings
             self.assertFalse(any(f.target == "/packs/movies/" for f in g6))
-            # Drift page triggers multi_h1 RED, body_missing_pk RED, missing_synonyms RED
+            # Drift page triggers multi_h1 RED, body_missing_pk RED, missing_synonyms YELLOW by default
             self.assertEqual(keys.get("onpage_tdh_intent:multi_h1:/packs/drift/"), "RED")
             self.assertEqual(keys.get("onpage_tdh_intent:body_missing_pk:/packs/drift/"), "RED")
-            self.assertEqual(keys.get("onpage_tdh_intent:missing_synonyms:/packs/drift/"), "RED")
+            self.assertEqual(keys.get("onpage_tdh_intent:missing_synonyms:/packs/drift/"), "YELLOW")
             # Stuffed page triggers pk_stuffing RED
             self.assertEqual(keys.get("onpage_tdh_intent:pk_stuffing:/packs/stuffed/"), "RED")
 
+            # Opt-in strict_synonyms restores RED severity for missing synonyms
+            strict_cfg = dict(cfg, strict_synonyms=True)
+            _, strict_findings = gate.scan_site(dist, strict_cfg)
+            strict_keys = {f.key: f.severity for f in strict_findings if f.gate == "onpage_tdh_intent"}
+            self.assertEqual(strict_keys.get("onpage_tdh_intent:missing_synonyms:/packs/drift/"), "RED")
+
             # Auto-discovery in --project mode fails strict exit 1 due to Gate 6 RED
             self.assertEqual(gate.main(["--project", str(project)]), 1)
+
+    def test_sampled_max_pages_skips_orphan_false_positives(self) -> None:
+        pages: dict[str, tuple[int, str]] = {
+            "/sitemap.xml": (
+                200,
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                "<url><loc>https://sample.example/</loc></url>"
+                "<url><loc>https://sample.example/page-a/</loc></url>"
+                "<url><loc>https://sample.example/page-b/</loc></url>"
+                "</urlset>",
+            ),
+            "/": (
+                200,
+                f"""<!doctype html><html><head><title>Sample Home</title>
+                <meta name="description" content="Sample home page with clean metadata and concise tool description for testing." />
+                <link rel="canonical" href="https://sample.example/" /></head>
+                <body><main><h1>Sample Home</h1><canvas></canvas>
+                <p>{_unique_words("home", 120)}</p></main></body></html>""",
+            ),
+            # /page-a/ is only linked from /page-b/ (which is outside max_pages=2)
+            "/page-a/": (
+                200,
+                f"""<!doctype html><html><head><title>Page Alpha Sheet</title>
+                <meta name="description" content="Play Page Alpha Sheet online with our interactive tool and concise performance guide." />
+                <link rel="canonical" href="https://sample.example/page-a/" /></head>
+                <body><main><h1>Page Alpha Sheet</h1><canvas></canvas>
+                <p>{_unique_words("alpha", 120)}</p></main></body></html>""",
+            ),
+            "/page-b/": (
+                200,
+                f"""<!doctype html><html><head><title>Page Beta Sheet</title>
+                <meta name="description" content="Play Page Beta Sheet online with our interactive tool and concise performance guide." />
+                <link rel="canonical" href="https://sample.example/page-b/" /></head>
+                <body><main><h1>Page Beta Sheet</h1><canvas></canvas>
+                <p>{_unique_words("beta", 120)}</p><a href="/page-a/">Alpha</a></main></body></html>""",
+            ),
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                entry = pages.get(self.path)
+                if entry is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                code, body = entry
+                data = body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/xml" if self.path.endswith(".xml") else "text/html")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            # Truncated sample (max_pages=2 < 3 sitemap URLs): skips orphan check
+            _, sampled_findings = gate.scan_live_site(base_url, dict(gate.DEFAULT_CONFIG), max_pages=2, no_proxy=True)
+            self.assertFalse(any(f.key.startswith("index_hygiene:orphan:") for f in sampled_findings))
+
+            # Full scan (max_pages=3 == 3 sitemap URLs): /page-b/ is truly unlinked -> RED orphan
+            _, full_findings = gate.scan_live_site(base_url, dict(gate.DEFAULT_CONFIG), max_pages=3, no_proxy=True)
+            orphan_keys = {f.key for f in full_findings if f.key.startswith("index_hygiene:orphan:")}
+            self.assertEqual(orphan_keys, {"index_hygiene:orphan:/page-b/"})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_ai_snippet_eligibility_meta_data_nosnippet_and_x_robots_tag(self) -> None:
+        pages: dict[str, tuple[int, str, list[str]]] = {
+            "/sitemap.xml": (
+                200,
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                "<url><loc>https://ai.example/</loc></url>"
+                "<url><loc>https://ai.example/meta-nosnippet/</loc></url>"
+                "<url><loc>https://ai.example/max-zero/</loc></url>"
+                "<url><loc>https://ai.example/main-nosnippet/</loc></url>"
+                "<url><loc>https://ai.example/hdr-noindex/</loc></url>"
+                "<url><loc>https://ai.example/hdr-nosnippet/</loc></url>"
+                "<url><loc>https://ai.example/allowed-otherbot/</loc></url>"
+                "</urlset>",
+                [],
+            ),
+            "/robots.txt": (
+                200,
+                "User-agent: Google-Extended\nDisallow: /\n\nUser-agent: *\nAllow: /\n",
+                [],
+            ),
+            "/": (
+                200,
+                f"""<!doctype html><html><head><title>AI Eligible Home Page</title>
+                <meta name="robots" content="index, follow, max-snippet:-1">
+                <link rel="canonical" href="https://ai.example/" /></head>
+                <body><main><h1>AI Eligible Home</h1><canvas></canvas>
+                <span data-nosnippet>Cookie notice</span>
+                <p>{_unique_words("aihome", 120)}</p>
+                <a href="/meta-nosnippet/">A</a><a href="/max-zero/">B</a>
+                <a href="/main-nosnippet/">C</a><a href="/hdr-noindex/">D</a>
+                <a href="/hdr-nosnippet/">E</a><a href="/allowed-otherbot/">F</a>
+                </main></body></html>""",
+                [],
+            ),
+            "/meta-nosnippet/": (
+                200,
+                f"""<!doctype html><html><head><title>Meta Nosnippet Page</title>
+                <meta name="robots" content="index, nosnippet">
+                <link rel="canonical" href="https://ai.example/meta-nosnippet/" /></head>
+                <body><main><h1>Meta Nosnippet</h1><article><p>{_unique_words("mns", 400)}</p></article>
+                </main></body></html>""",
+                [],
+            ),
+            "/max-zero/": (
+                200,
+                f"""<!doctype html><html><head><title>Max Snippet Zero Page</title>
+                <meta name="googlebot" content="max-snippet: 0">
+                <link rel="canonical" href="https://ai.example/max-zero/" /></head>
+                <body><main><h1>Max Zero</h1><article><p>{_unique_words("mzero", 400)}</p></article>
+                </main></body></html>""",
+                [],
+            ),
+            "/main-nosnippet/": (
+                200,
+                f"""<!doctype html><html><head><title>Main Container Data Nosnippet</title>
+                <link rel="canonical" href="https://ai.example/main-nosnippet/" /></head>
+                <body><main data-nosnippet><h1>Main Data Nosnippet</h1>
+                <article><p>{_unique_words("mainns", 400)}</p></article>
+                </main></body></html>""",
+                [],
+            ),
+            "/hdr-noindex/": (
+                200,
+                f"""<!doctype html><html><head><title>Header Noindex Page</title>
+                <link rel="canonical" href="https://ai.example/hdr-noindex/" /></head>
+                <body><main><h1>Header Noindex</h1><article><p>{_unique_words("hni", 400)}</p></article>
+                </main></body></html>""",
+                ["noindex, nofollow"],
+            ),
+            "/hdr-nosnippet/": (
+                200,
+                f"""<!doctype html><html><head><title>Header Nosnippet Page</title>
+                <link rel="canonical" href="https://ai.example/hdr-nosnippet/" /></head>
+                <body><main><h1>Header Nosnippet</h1><article><p>{_unique_words("hns", 400)}</p></article>
+                </main></body></html>""",
+                ["googlebot: max-snippet:0"],
+            ),
+            "/allowed-otherbot/": (
+                200,
+                f"""<!doctype html><html><head><title>Other Bot Directives Ignored</title>
+                <meta name="robots" content="max-snippet:160">
+                <link rel="canonical" href="https://ai.example/allowed-otherbot/" /></head>
+                <body><main><h1>Other Bot Clean</h1><article><p>{_unique_words("other", 400)}</p></article>
+                </main></body></html>""",
+                ["google-extended: noindex", "bingbot: nosnippet"],
+            ),
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                entry = pages.get(self.path)
+                if entry is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                code, body, x_robots_list = entry
+                data = body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/xml" if self.path.endswith(".xml") else "text/html")
+                for hdr in x_robots_list:
+                    self.send_header("X-Robots-Tag", hdr)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            _, findings = gate.scan_live_site(base_url, dict(gate.DEFAULT_CONFIG), no_proxy=True)
+            sev_by_key = {f.key: f.severity for f in findings}
+
+            self.assertEqual(sev_by_key.get("index_hygiene:nosnippet:/meta-nosnippet/"), "RED")
+            self.assertEqual(sev_by_key.get("index_hygiene:nosnippet:/max-zero/"), "RED")
+            self.assertEqual(sev_by_key.get("index_hygiene:main_data_nosnippet:/main-nosnippet/"), "RED")
+            self.assertEqual(sev_by_key.get("index_hygiene:sitemap_noindex:/hdr-noindex/"), "RED")
+            self.assertEqual(sev_by_key.get("index_hygiene:nosnippet:/hdr-nosnippet/"), "RED")
+
+            # Clean root (with local <span data-nosnippet> and max-snippet:-1) and Google-Extended/bingbot headers pass
+            self.assertFalse(any(f.target in ("/", "/allowed-otherbot/") for f in findings))
+
+            # allow_nosnippet_paths whitelist suppresses nosnippet finding on opted-in paths
+            cfg_allow = dict(gate.DEFAULT_CONFIG, allow_nosnippet_paths=["/meta-nosnippet/"])
+            _, allow_findings = gate.scan_live_site(base_url, cfg_allow, no_proxy=True)
+            self.assertNotIn("index_hygiene:nosnippet:/meta-nosnippet/", {f.key for f in allow_findings})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_robots_txt_crawl_blocking_respects_googlebot_and_ignores_google_extended(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            _write_page(
+                dist,
+                "index.html",
+                f"""<!doctype html><html><head><title>Robots Test Home</title>
+                <link rel="canonical" href="https://r.example/" /></head>
+                <body><main><h1>Robots Home</h1><canvas></canvas>
+                <p>{_unique_words("rhome", 120)}</p>
+                <a href="/guides/scoring/">Scoring</a>
+                <a href="/guides/secret/">Secret</a></main></body></html>""",
+            )
+            for slug in ("scoring", "secret"):
+                _write_page(
+                    dist,
+                    f"guides/{slug}/index.html",
+                    f"""<!doctype html><html><head><title>Guide {slug}</title>
+                    <link rel="canonical" href="https://r.example/guides/{slug}/" /></head>
+                    <body><main><h1>Guide {slug}</h1><article><p>{_unique_words(slug, 400)}</p></article>
+                    <a href="/">Home</a></main></body></html>""",
+                )
+            _write_sitemap(
+                dist,
+                [
+                    "https://r.example/",
+                    "https://r.example/guides/scoring/",
+                    "https://r.example/guides/secret/",
+                ],
+            )
+
+            # 1. Blocking Google-Extended only does NOT block Google Search / AI Overviews
+            (dist / "robots.txt").write_text("User-agent: Google-Extended\nDisallow: /\n", encoding="utf-8")
+            _, f_ext = gate.scan_site(dist, dict(gate.DEFAULT_CONFIG))
+            self.assertFalse(any("robots_blocked" in f.key for f in f_ext))
+
+            # 2. Longest-match Allow overrides Disallow; /guides/secret/ blocked, /guides/scoring/ allowed
+            (dist / "robots.txt").write_text(
+                "User-agent: *\nDisallow: /guides/\nAllow: /guides/scoring/\n",
+                encoding="utf-8",
+            )
+            _, f_part = gate.scan_site(dist, dict(gate.DEFAULT_CONFIG))
+            blocked_keys = {f.key: f.severity for f in f_part if "robots_blocked" in f.key}
+            self.assertEqual(blocked_keys, {"index_hygiene:robots_blocked:/guides/secret/": "RED"})
+
+            # 3. Explicit Googlebot group overrides '*' Disallow: /
+            (dist / "robots.txt").write_text(
+                "User-agent: *\nDisallow: /\n\nUser-agent: Googlebot\nDisallow:\n",
+                encoding="utf-8",
+            )
+            _, f_gb = gate.scan_site(dist, dict(gate.DEFAULT_CONFIG))
+            self.assertFalse(any("robots_blocked" in f.key for f in f_gb))
+
+            # 4. Bulk (>5 URLs) Disallow: / collapses into a single sitewide RED finding
+            for i in range(4):
+                _write_page(
+                    dist,
+                    f"extra-{i}/index.html",
+                    f"""<!doctype html><html><head><title>Extra {i}</title>
+                    <link rel="canonical" href="https://r.example/extra-{i}/" /></head>
+                    <body><main><h1>Extra {i}</h1><article><p>{_unique_words(f'ex{i}', 400)}</p></article>
+                    </main></body></html>""",
+                )
+            _write_sitemap(
+                dist,
+                [
+                    "https://r.example/",
+                    "https://r.example/guides/scoring/",
+                    "https://r.example/guides/secret/",
+                    *(f"https://r.example/extra-{i}/" for i in range(4)),
+                ],
+            )
+            (dist / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
+            _, f_bulk = gate.scan_site(dist, dict(gate.DEFAULT_CONFIG))
+            bulk_keys = {f.key: f.severity for f in f_bulk if "robots_blocked" in f.key}
+            self.assertEqual(bulk_keys, {"index_hygiene:robots_blocked:sitewide": "RED"})
+
+    def test_csr_empty_tool_shell_no_main_invalid_jsonld_and_img_alt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            # Homepage: valid JSON-LD + decorative images (alt="", aria-hidden) -> clean
+            _write_page(
+                dist,
+                "index.html",
+                f"""<!doctype html><html><head><title>Tool Suite Home</title>
+                <link rel="canonical" href="https://tools.example/" />
+                <script type="application/ld+json">{{"@context":"https://schema.org","@type":"WebApplication","name":"Tool Suite"}}</script>
+                </head><body><main><h1>Tool Suite</h1><canvas></canvas>
+                <img src="/logo.png" alt="Tool Suite Logo">
+                <img src="/bg.png" alt="">
+                <img src="/icon.svg" aria-hidden="true">
+                <p>{_unique_words("home", 120)}</p>
+                <a href="/csr-shell/">CSR Shell</a>
+                <a href="/thin-tool/">Thin Tool</a>
+                <a href="/bad-schema/">Bad Schema</a></main></body></html>""",
+            )
+            # Page 1: CSR empty tool shell (<40 visible words) + missing <main>
+            _write_page(
+                dist,
+                "csr-shell/index.html",
+                """<!doctype html><html><head><title>CSR Shell Tool</title>
+                <link rel="canonical" href="https://tools.example/csr-shell/" /></head>
+                <body><div><h1>CSR Shell Tool</h1><canvas></canvas><p>Loading game...</p></div></body></html>""",
+            )
+            # Page 2: Thin tool (40..79 words) + content <img> missing alt
+            _write_page(
+                dist,
+                "thin-tool/index.html",
+                f"""<!doctype html><html><head><title>Thin Tool Page</title>
+                <link rel="canonical" href="https://tools.example/thin-tool/" /></head>
+                <body><main><h1>Thin Tool</h1><canvas></canvas>
+                <img src="/screenshot.png">
+                <p>{_unique_words("thintool", 55)}</p></main></body></html>""",
+            )
+            # Page 3: Malformed JSON-LD
+            _write_page(
+                dist,
+                "bad-schema/index.html",
+                f"""<!doctype html><html><head><title>Bad Schema Guide</title>
+                <link rel="canonical" href="https://tools.example/bad-schema/" />
+                <script type="application/ld+json">{{"@context":"https://schema.org", broken}}</script>
+                </head><body><main><h1>Bad Schema Guide</h1>
+                <article><p>{_unique_words("badschema", 400)}</p></article></main></body></html>""",
+            )
+            _write_sitemap(
+                dist,
+                [
+                    "https://tools.example/",
+                    "https://tools.example/csr-shell/",
+                    "https://tools.example/thin-tool/",
+                    "https://tools.example/bad-schema/",
+                ],
+            )
+
+            _, findings = gate.scan_site(dist, dict(gate.DEFAULT_CONFIG))
+            sev_by_key = {f.key: f.severity for f in findings}
+
+            # Clean homepage should have zero findings
+            self.assertFalse(any(f.target == "/" for f in findings))
+            # CSR empty shell -> RED tool_empty_ssr + YELLOW no_main
+            self.assertEqual(sev_by_key.get("page_budget:tool_empty_ssr:/csr-shell/"), "RED")
+            self.assertEqual(sev_by_key.get("index_hygiene:no_main:/csr-shell/"), "YELLOW")
+            # Thin tool -> YELLOW tool_thin + YELLOW img_missing_alt
+            self.assertEqual(sev_by_key.get("page_budget:tool_thin:/thin-tool/"), "YELLOW")
+            self.assertEqual(sev_by_key.get("index_hygiene:img_missing_alt:/thin-tool/"), "YELLOW")
+            # Bad schema -> RED invalid_jsonld
+            self.assertEqual(sev_by_key.get("index_hygiene:invalid_jsonld:/bad-schema/"), "RED")
 
 
 if __name__ == "__main__":

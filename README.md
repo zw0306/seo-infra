@@ -9,7 +9,7 @@ SEO 报表基础设施仓库，集中管理所有项目通用的 SEO 周报自�
   seo-report-core.yml       # Google SEO 周报（Reusable Workflow）
   seo-monitor-core.yml      # SEO 异常健康监控与告警（Reusable Workflow）
 scripts/
-  seo_gate.py                 # 上线前 5 项 SEO 红绿灯门禁（零依赖，支持 --project 自动识别 Astro/Next.js、--dist、--base-url 与 --serve-cmd）
+  seo_gate.py                 # 上线前 6 项 SEO 红绿灯门禁（零依赖，含 AI 摘要资格/X-Robots-Tag/robots.txt/CSR 空壳/JSON-LD 校验）
   seo_health_monitor.py       # HTTP / GSC 抓取收录 / Sitemap / GSC+GA4 流量异动监控
   seo_weekly_summary.py       # Telegram 极简摘要生成
   generate_weekly_markdown.py # 语义聚类深度周报生成（支持 CTR 异常词分析 + 趋势 Section）
@@ -151,7 +151,7 @@ jobs:
 
 ### 上线前 6-Gate SEO 门禁（`seo_gate.py`）
 
-同时支持 Astro 静态导出（`dist/`）、Next.js 静态导出（`out/`）、Next.js SSR（`.next/BUILD_ID`）及任意自定义预览服（含第 6 关 `onpage_tdh_intent`）：
+同时支持 Astro 静态导出（`dist/`）、Next.js 静态导出（`out/`）、Next.js SSR（`.next/BUILD_ID`）及任意自定义预览服；在原有 6 关基础上内置对 Google Search & AI Overviews/AI Mode 展示资格的确定性校验（`robots.txt` 抓取阻断、HTML meta 与 HTTP `X-Robots-Tag` 的 `noindex`/`nosnippet`/`max-snippet:0`、主容器 `data-nosnippet`、工具页 CSR 空壳最小可见词数、`<main>` 地标、JSON-LD 语法与内容图片 `alt`）：
 
 ```bash
 # 1. 自动识别项目类型（自动读取 .seo-gate.json、seo-gate-baseline.json 与 seo-gate-keywords.json）
