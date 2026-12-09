@@ -667,6 +667,47 @@ def generate_report(args) -> str:
                 lines.append(f"> ⚠️ Bing 数据加载失败: {e}")
                 lines.append("")
 
+    # 动态计算后续章节号
+    next_sec = 9 + (1 if trends_angles else 0) + (1 if (bing_dir and (Path(bing_dir) / "queries.json").exists()) else 0)
+
+    # 附加章节：GA4 精细化运营（设备/渠道/国家/AI来源/核心漏斗/互推）
+    ga4_ops_md = getattr(args, "ga4_ops_md", None)
+    if ga4_ops_md and Path(ga4_ops_md).exists():
+        try:
+            ops_text = Path(ga4_ops_md).read_text(encoding="utf-8").strip()
+            if ops_text:
+                lines += [f"## {next_sec}. 🎯 GA4 精细化运营（设备 · AI 来源 · 漏斗 · 互推）", ""]
+                # 将子章节的 `## ` / `### ` 降一级以融入周报大纲
+                for raw_line in ops_text.splitlines():
+                    if raw_line.startswith("### "):
+                        lines.append("#### " + raw_line[4:])
+                    elif raw_line.startswith("## "):
+                        lines.append("### " + raw_line[3:])
+                    else:
+                        lines.append(raw_line)
+                lines.append("")
+                next_sec += 1
+        except Exception as e:
+            lines.append(f"> ⚠️ GA4 精细化运营段落加载失败: {e}")
+            lines.append("")
+
+    # 附加章节：统一台账到期复盘检查点提醒（只读扫描）
+    ops_log_dir = getattr(args, "ops_log_dir", None)
+    if ops_log_dir and Path(ops_log_dir).exists():
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            from ops_log_reminders import format_markdown_reminders, scan_repo_ops_logs
+
+            scan = scan_repo_ops_logs(ops_log_dir)
+            rem_md = format_markdown_reminders(scan, section_num=str(next_sec))
+            if rem_md:
+                lines.append(rem_md)
+        except Exception as e:
+            lines.append(f"> ⚠️ 复盘检查点扫描失败: {e}")
+            lines.append("")
+
     return "\n".join(lines)
 
 
@@ -679,6 +720,8 @@ def main():
     parser.add_argument("--domain",   required=True, help="站点域名")
     parser.add_argument("--out",      required=True, help="输出 Markdown 文件路径")
     parser.add_argument("--bing-dir", default=None,  help="Bing 数据目录（可选），由 fetch_bing.py 生成")
+    parser.add_argument("--ga4-ops-md", default=None, help="GA4 精细化运营 Markdown 片段路径（可选），由 ga4_ops_query.py 生成")
+    parser.add_argument("--ops-log-dir", default=None, help="仓库根目录路径（可选），扫描统一复盘台账中的到期检查点")
     args = parser.parse_args()
 
     print(f"\n🚀 生成 SEO Markdown 周报: {args.domain}")

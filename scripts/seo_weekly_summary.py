@@ -413,6 +413,85 @@ def build_bing_section(bing_dir: Path) -> str:
 
 
 # ──────────────────────────────────────────────
+# GA4 精细化运营段落 + 复盘检查点提醒（可选）
+# ──────────────────────────────────────────────
+
+def build_ga4_ops_section(data: dict) -> str:
+    """将 ga4_ops_query.py --report daily-brief --format json 浓缩为 3~5 行 Telegram 安全摘要。"""
+    if not isinstance(data, dict):
+        return ""
+    lines = ["─────────────────────", "🎯 *GA4 精细化运营快照（近 7 天）*"]
+    added = False
+
+    # 1. 设备互动率对比（Desktop vs Mobile）
+    dev_rows = (data.get("by_device") or {}).get("rows") or []
+    dev_parts = []
+    for r in dev_rows:
+        cat = str(r.get("deviceCategory", "")).lower()
+        if cat in ("desktop", "mobile"):
+            label = "桌面" if cat == "desktop" else "移动"
+            dev_parts.append(f"{label} {r.get('sessions', 0):,}会话(互动{r.get('engagementRate_pct', 0):.1f}%)")
+    if dev_parts:
+        lines.append("• 设备：" + " | ".join(dev_parts))
+        added = True
+
+    # 2. 核心漏斗
+    funnel = data.get("funnel") or {}
+    f_steps = funnel.get("steps") or []
+    if len(f_steps) >= 2:
+        chain = " → ".join(f"`{s['event']}`({s['users']:,})" for s in f_steps[:4])
+        cum = f_steps[-1].get("cum_conv_pct", 0)
+        lines.append(f"• 漏斗：{chain}（累计 {cum}%）")
+        bd = funnel.get("biggest_dropoff")
+        if bd:
+            lines.append(f"  └ 最大流失：`{bd['from']}` → `{bd['to']}`（-{bd['drop_pct']}%）")
+        added = True
+
+    # 3. 站内互推 CTR
+    promo = data.get("promo_funnel") or {}
+    p_steps = promo.get("steps") or []
+    if len(p_steps) >= 2 and p_steps[0].get("users", 0) > 0:
+        imp_u = p_steps[0]["users"]
+        clk_u = p_steps[1]["users"]
+        ctr = p_steps[1].get("step_conv_pct", 0)
+        lines.append(f"• 互推：{imp_u:,}人曝光 → {clk_u:,}人点击（CTR {ctr}%）")
+        added = True
+
+    # 4. AI 助手来源
+    ai_sum = (data.get("ai_referrals") or {}).get("summary") or {}
+    if ai_sum.get("ai_sessions", 0) > 0:
+        lines.append(
+            f"• AI 来源：{ai_sum['ai_sessions']:,} 会话（占 {ai_sum.get('ai_share_of_total_pct', 0)}%，"
+            f"互动 {ai_sum.get('ai_engagement_rate_pct', 0)}%）"
+        )
+        added = True
+
+    # 5. 广告/电商收入（仅 > 0 时显示）
+    ov_sum = (data.get("overview") or {}).get("summary") or {}
+    rev_curr = (ov_sum.get("totalRevenue") or {}).get("current", 0)
+    if rev_curr and float(rev_curr) > 0:
+        rev_delta = (ov_sum.get("totalRevenue") or {}).get("delta_pct")
+        d_str = f"（{rev_delta:+.1f}%）" if rev_delta is not None else ""
+        lines.append(f"• GA4 收入：${float(rev_curr):.2f}{d_str}")
+        added = True
+
+    return "\n".join(lines) if added else ""
+
+
+def _append_section_before_footer(message: str, section: str) -> str:
+    """在 Telegram 消息的「完整报告见附件」结尾行之前插入一段内容。"""
+    if not section:
+        return message
+    footer_marker = "完整报告见附件 👆"
+    if message.endswith(footer_marker):
+        sep_idx = message.rfind("─────────────────────")
+        if sep_idx != -1:
+            body = message[:sep_idx].rstrip()
+            return body + "\n" + section.strip() + "\n─────────────────────\n" + footer_marker
+    return message.rstrip() + "\n" + section.strip()
+
+
+# ──────────────────────────────────────────────
 # 快照存储
 # ──────────────────────────────────────────────
 
@@ -444,6 +523,8 @@ def main():
     parser.add_argument("--out", default="telegram.txt", help="输出 Telegram 消息文件路径")
     parser.add_argument("--snapshot", default="snapshot.json", help="本周快照输出路径")
     parser.add_argument("--bing-dir", default=None, help="Bing 数据目录（可选），由 fetch_bing.py 生成")
+    parser.add_argument("--ga4-ops-json", default=None, help="GA4 精细化运营简报 JSON（可选），由 ga4_ops_query.py 生成")
+    parser.add_argument("--ops-log-dir", default=None, help="仓库根目录路径（可选），扫描统一复盘台账中的到期检查点")
     args = parser.parse_args()
 
     # 读取输入
@@ -479,13 +560,38 @@ def main():
         bing_dir = Path(args.bing_dir)
         bing_section = build_bing_section(bing_dir)
         if bing_section:
-            # 移除原有的结尾行，插入 Bing 段落后再加回来
-            if message.endswith("完整报告见附件 👆"):
-                message = message[: message.rfind("─────────────────────")]
-            message = message.rstrip() + "\n" + bing_section + "\n─────────────────────\n完整报告见附件 👆"
+            message = _append_section_before_footer(message, bing_section)
             print("✅ 已追加 Bing 数据段落")
         else:
             print("ℹ️  Bing 数据为空或未找到，跳过 Bing 段落")
+
+    # 追加 GA4 精细化运营段落（可选）
+    if args.ga4_ops_json and Path(args.ga4_ops_json).exists():
+        try:
+            with open(args.ga4_ops_json, encoding="utf-8") as f:
+                ga4_ops_data = json.load(f)
+            ops_section = build_ga4_ops_section(ga4_ops_data)
+            if ops_section:
+                message = _append_section_before_footer(message, ops_section)
+                print("✅ 已追加 GA4 精细化运营段落")
+        except Exception as e:
+            print(f"⚠️ GA4 精细化运营段落解析失败（已跳过）: {e}")
+
+    # 追加到期复盘检查点提醒（可选，只读扫描）
+    if args.ops_log_dir and Path(args.ops_log_dir).exists():
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            from ops_log_reminders import format_telegram_reminders, scan_repo_ops_logs
+
+            scan = scan_repo_ops_logs(args.ops_log_dir)
+            rem_section = format_telegram_reminders(scan)
+            if rem_section:
+                message = _append_section_before_footer(message, rem_section)
+                print("✅ 已追加复盘检查点提醒")
+        except Exception as e:
+            print(f"⚠️ 复盘检查点扫描失败（已跳过）: {e}")
 
     # 写出 Telegram 消息
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)

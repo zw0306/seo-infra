@@ -9,6 +9,9 @@ SEO 报表基础设施仓库，集中管理所有项目通用的 SEO 周报自�
   seo-report-core.yml       # Google SEO 周报（Reusable Workflow）
   seo-monitor-core.yml      # SEO 异常健康监控与告警（Reusable Workflow）
 scripts/
+  check_google_status.py      # Google Search Status Dashboard 算法窗口精准判别（区分 Preannounced / Rolling out / Stabilizing / Clear）
+  ga4_ops_query.py            # GA4 Data API REST 只读多维查询（设备/渠道/国家/AI来源/核心漏斗/互推CTR/A/B实验）
+  ops_log_reminders.py        # 统一复盘台账扫描器（自动识别 reports/ops-log.md 中的 ⏳ 待复盘 检查点）
   seo_gate.py                 # 上线前 6 项 SEO 红绿灯门禁（零依赖，含 AI 摘要资格/X-Robots-Tag/robots.txt/CSR 空壳/JSON-LD 校验）
   seo_health_monitor.py       # HTTP / GSC 抓取收录 / Sitemap / GSC+GA4 流量异动监控
   seo_weekly_summary.py       # Telegram 极简摘要生成
@@ -40,6 +43,9 @@ jobs:
       seo_domain: ${{ vars.SEO_DOMAIN }}
       ga4_property_id: ${{ vars.GA4_PROPERTY_ID }}
       seo_niche_keywords: ${{ vars.SEO_NICHE_KEYWORDS }}  # 可选，不配置则自动从 domain 推断
+      ga4_funnel_steps: "page_view,dive_start,dive_complete,play_again"  # 可选：GA4 核心漏斗事件
+      ga4_goal_event: "dive_complete"                                    # 可选：Top 落地页目标事件
+      ga4_promo_steps: "promo_impression,promo_click"                    # 可选：站内互推 CTR 漏斗
     secrets:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
@@ -180,6 +186,17 @@ SIMILARWEB_MIRROR_URL="http://<mirror-host>:<port>" python3 scripts/similarweb_k
 
 # 3. 离线分析已有词表并生成 Gate 6 关键词配置草稿
 python3 scripts/similarweb_keywords.py analyze docs/keywords/krillion-keywords-2026-11.json --max-kd 10 --emit-gate-draft seo-gate-keywords.draft.json
+```
+
+### GA4 精细化运营简报与统一复盘台账（`ga4_ops_query.py` & `ops_log_reminders.py`）
+
+- **单源周报融合**：`seo-report-core.yml` 已原生调用 `ga4_ops_query.py`（纯 HTTPS REST，只需 `google-auth` + `requests`），在原有周报 Telegram 摘要与 Markdown 附件中自动追加设备互动率、AI 助手来源、核心玩法/工具漏斗与站内互推 CTR，并将 `ga4-ops.json` 归档进 `reports/archive/YYYY-MM-DD/`。
+- **统一复盘台账（全站群推荐 `reports/ops-log.md`）**：周报运行时只读扫描台账（自动兼容 `reports/ops-log.md` → `reports/archive/ops-log.md` → `docs/seo-action-log.md` → `seo/log.md`），遇到 `⏳ 待复盘 (YYYY-MM-DD)` 且已到期或 7 天内到期的检查点，自动附在 Telegram 摘要末尾提醒，绝不改写台账文件、无 Git 合并冲突。
+
+```bash
+# 本地按需直查（自动复用 ~/.config/claude-seo/google-api.json）
+python3 scripts/ga4_ops_query.py --site krillion-game.app --report daily-brief --days 7
+python3 scripts/ops_log_reminders.py --repo-dir /path/to/your-site --format telegram
 ```
 
 ### 运行单元测试

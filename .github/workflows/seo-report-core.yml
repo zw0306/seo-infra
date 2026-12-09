@@ -21,6 +21,21 @@ on:
         required: false
         type: string
         default: ""
+      ga4_funnel_steps:
+        description: "GA4 核心漏斗事件（逗号分隔，可选），例如 page_view,dive_start,dive_complete,play_again"
+        required: false
+        type: string
+        default: ""
+      ga4_goal_event:
+        description: "GA4 Top 落地页目标事件（可选），例如 dive_complete 或 quiz_complete"
+        required: false
+        type: string
+        default: ""
+      ga4_promo_steps:
+        description: "GA4 站内互推漏斗事件（逗号分隔，可选），例如 promo_impression,promo_click"
+        required: false
+        type: string
+        default: ""
     secrets:
       GOOGLE_API_KEY:
         required: true
@@ -137,9 +152,12 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_TARGET_CHAT: ${{ secrets.TELEGRAM_TARGET_CHAT }}
           BING_API_KEY: ${{ secrets.BING_API_KEY }}
+          GA4_FUNNEL_STEPS: ${{ inputs.ga4_funnel_steps }}
+          GA4_GOAL_EVENT: ${{ inputs.ga4_goal_event }}
+          GA4_PROMO_STEPS: ${{ inputs.ga4_promo_steps }}
         run: |
-          # 安装必要的 Python 库 (requests 给 fetch_bing.py 使用)
-          python3 -m pip install requests || true
+          # 安装必要的 Python 库 (requests 给 fetch_bing.py，google-auth 给 ga4_ops_query.py)
+          python3 -m pip install requests google-auth || true
 
           WORKSPACE=$GITHUB_WORKSPACE
           REPORT_DIR="$WORKSPACE/reports/seo-weekly"
@@ -202,6 +220,30 @@ jobs:
             --json > "$TMP_DIR/ga4_14d.json" || echo "{}" > "$TMP_DIR/ga4_14d.json"
           echo "✅ GA4 16天数据已拉取"
 
+          # 6b. GA4 精细化运营简报（设备/渠道/国家/AI来源/核心漏斗/互推 CTR，单次拉取同时输出 JSON + MD，失败不阻断）
+          GA4_OPS_ARGS=(
+            --property "$GA4_PROPERTY"
+            --site "$DOMAIN"
+            --report daily-brief
+            --days 7
+            --json-out "$TMP_DIR/ga4-ops.json"
+            --md-out "$TMP_DIR/ga4-ops.md"
+          )
+          if [ -n "$GA4_FUNNEL_STEPS" ]; then
+            GA4_OPS_ARGS+=(--steps "$GA4_FUNNEL_STEPS")
+          fi
+          if [ -n "$GA4_GOAL_EVENT" ]; then
+            GA4_OPS_ARGS+=(--goal "$GA4_GOAL_EVENT")
+          fi
+          if [ -n "$GA4_PROMO_STEPS" ]; then
+            GA4_OPS_ARGS+=(--promo-steps "$GA4_PROMO_STEPS")
+          fi
+          if python3 "$GITHUB_WORKSPACE/.seo-infra/scripts/ga4_ops_query.py" "${GA4_OPS_ARGS[@]}" > /dev/null; then
+            echo "✅ GA4 精细化运营简报已拉取"
+          else
+            echo "⚠️ GA4 精细化运营简报拉取失败，跳过（不阻断主流程）"
+          fi
+
           # 7. 提取辅助变量
           PSI_SCORE=$(jq '.categories.performance.score // 0 | (. * 100) | floor' "$TMP_DIR/psi.json" 2>/dev/null || echo "0")
           INDEXED_COUNT=$(jq '.summary.pass // 0' "$TMP_DIR/inspection.json" 2>/dev/null || echo "0")
@@ -211,9 +253,12 @@ jobs:
           PREV_SNAPSHOT="$SNAPSHOT_DIR/gsc-snapshot-prev.json"
 
           # 9. 生成 Telegram 极简摘要
-          SUMMARY_ARGS="--gsc $TMP_DIR/gsc.json --ga4 $TMP_DIR/ga4.json --domain $DOMAIN --week $WEEK_NUM --psi $PSI_SCORE --indexed $INDEXED_COUNT --out $TMP_DIR/telegram.txt --snapshot $TMP_DIR/snapshot-this.json"
+          SUMMARY_ARGS="--gsc $TMP_DIR/gsc.json --ga4 $TMP_DIR/ga4.json --domain $DOMAIN --week $WEEK_NUM --psi $PSI_SCORE --indexed $INDEXED_COUNT --out $TMP_DIR/telegram.txt --snapshot $TMP_DIR/snapshot-this.json --ops-log-dir $WORKSPACE"
           if [ -f "$PREV_SNAPSHOT" ]; then
               SUMMARY_ARGS="$SUMMARY_ARGS --prev $PREV_SNAPSHOT"
+          fi
+          if [ -f "$TMP_DIR/ga4-ops.json" ]; then
+              SUMMARY_ARGS="$SUMMARY_ARGS --ga4-ops-json $TMP_DIR/ga4-ops.json"
           fi
 
           # 9b. 拉取 Bing 数据（可选，不阻断主流程）
@@ -242,9 +287,12 @@ jobs:
           python3 -m pip install torch --index-url https://download.pytorch.org/whl/cpu || true
           python3 -m pip install sentence-transformers scikit-learn || echo "⚠️ 聚类依赖包安装失败"
           REPORT_NAME_MD="SEO-Weekly-Markdown-$DOMAIN-$(date +%Y%m%d).md"
-          MARKDOWN_BING_ARG=""
+          MARKDOWN_EXTRA_ARGS="--ops-log-dir $WORKSPACE"
           if [ -d "$TMP_DIR/bing" ]; then
-            MARKDOWN_BING_ARG="--bing-dir $TMP_DIR/bing"
+            MARKDOWN_EXTRA_ARGS="$MARKDOWN_EXTRA_ARGS --bing-dir $TMP_DIR/bing"
+          fi
+          if [ -f "$TMP_DIR/ga4-ops.md" ]; then
+            MARKDOWN_EXTRA_ARGS="$MARKDOWN_EXTRA_ARGS --ga4-ops-md $TMP_DIR/ga4-ops.md"
           fi
           python3 "$GITHUB_WORKSPACE/.seo-infra/scripts/generate_weekly_markdown.py" \
             --gsc-this "$TMP_DIR/gsc.json" \
@@ -252,7 +300,7 @@ jobs:
             --ga4-14d  "$TMP_DIR/ga4_14d.json" \
             --domain   "$DOMAIN" \
             --out      "$REPORT_DIR/$REPORT_NAME_MD" \
-            $MARKDOWN_BING_ARG || echo "⚠️ Markdown 周报生成失败，不阻断主流程"
+            $MARKDOWN_EXTRA_ARGS || echo "⚠️ Markdown 周报生成失败，不阻断主流程"
 
           # 11. 发送 Telegram 文字摘要
           TELEGRAM_TEXT=$(cat "$TMP_DIR/telegram.txt")
@@ -282,6 +330,7 @@ jobs:
           
           cp "$TMP_DIR/gsc.json" "$ARCHIVE_DIR/gsc.json" || true
           cp "$TMP_DIR/ga4.json" "$ARCHIVE_DIR/ga4.json" || true
+          cp "$TMP_DIR/ga4-ops.json" "$ARCHIVE_DIR/ga4-ops.json" || true
           cp "$TMP_DIR/psi.json" "$ARCHIVE_DIR/pagespeed.json" || true
           cp "$TMP_DIR/inspection.json" "$ARCHIVE_DIR/inspection.json" || true
           cp "$TMP_DIR/trends.json" "$ARCHIVE_DIR/trends.json" || true
