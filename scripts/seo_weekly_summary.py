@@ -565,6 +565,7 @@ def main():
         else:
             print("ℹ️  Bing 数据为空或未找到，跳过 Bing 段落")
 
+    ga4_ops_data = None
     # 追加 GA4 精细化运营段落（可选）
     if args.ga4_ops_json and Path(args.ga4_ops_json).exists():
         try:
@@ -577,6 +578,7 @@ def main():
         except Exception as e:
             print(f"⚠️ GA4 精细化运营段落解析失败（已跳过）: {e}")
 
+    reminders_scan = None
     # 追加到期复盘检查点提醒（可选，只读扫描）
     if args.ops_log_dir and Path(args.ops_log_dir).exists():
         try:
@@ -585,13 +587,29 @@ def main():
                 sys.path.insert(0, script_dir)
             from ops_log_reminders import format_telegram_reminders, scan_repo_ops_logs
 
-            scan = scan_repo_ops_logs(args.ops_log_dir)
-            rem_section = format_telegram_reminders(scan)
+            reminders_scan = scan_repo_ops_logs(args.ops_log_dir)
+            rem_section = format_telegram_reminders(reminders_scan)
             if rem_section:
                 message = _append_section_before_footer(message, rem_section)
                 print("✅ 已追加复盘检查点提醒")
         except Exception as e:
             print(f"⚠️ 复盘检查点扫描失败（已跳过）: {e}")
+
+    # 追加规则异常标红（零 LLM 成本，精准提示需要本地 AI 介入的痛点）
+    if ga4_ops_data is not None or reminders_scan is not None:
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            from ops_anomalies import detect_ops_anomalies, format_telegram_anomalies
+
+            anomalies = detect_ops_anomalies(ga4_ops_data, reminders_scan)
+            anom_section = format_telegram_anomalies(anomalies)
+            if anom_section:
+                message = _append_section_before_footer(message, anom_section)
+                print(f"✅ 已追加 {len(anomalies)} 条规则异常标红")
+        except Exception as e:
+            print(f"⚠️ 规则异常标红计算失败（已跳过）: {e}")
 
     # 写出 Telegram 消息
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)

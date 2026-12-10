@@ -294,6 +294,9 @@ jobs:
           if [ -f "$TMP_DIR/ga4-ops.md" ]; then
             MARKDOWN_EXTRA_ARGS="$MARKDOWN_EXTRA_ARGS --ga4-ops-md $TMP_DIR/ga4-ops.md"
           fi
+          if [ -f "$TMP_DIR/ga4-ops.json" ]; then
+            MARKDOWN_EXTRA_ARGS="$MARKDOWN_EXTRA_ARGS --ga4-ops-json $TMP_DIR/ga4-ops.json"
+          fi
           python3 "$GITHUB_WORKSPACE/.seo-infra/scripts/generate_weekly_markdown.py" \
             --gsc-this "$TMP_DIR/gsc.json" \
             --gsc-last "$TMP_DIR/gsc_last.json" \

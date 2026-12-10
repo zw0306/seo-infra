@@ -670,6 +670,47 @@ def generate_report(args) -> str:
     # 动态计算后续章节号
     next_sec = 9 + (1 if trends_angles else 0) + (1 if (bing_dir and (Path(bing_dir) / "queries.json").exists()) else 0)
 
+    # 先扫描台账与加载 GA4 Ops JSON（用于规则异常标红 + 到期提醒）
+    ga4_ops_json_path = getattr(args, "ga4_ops_json", None)
+    ga4_ops_data = None
+    if ga4_ops_json_path and Path(ga4_ops_json_path).exists():
+        try:
+            ga4_ops_data = json.loads(Path(ga4_ops_json_path).read_text(encoding="utf-8"))
+        except Exception as e:
+            lines.append(f"> ⚠️ GA4 Ops JSON 解析失败: {e}")
+            lines.append("")
+
+    ops_log_dir = getattr(args, "ops_log_dir", None)
+    reminders_scan = None
+    if ops_log_dir and Path(ops_log_dir).exists():
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            from ops_log_reminders import scan_repo_ops_logs
+
+            reminders_scan = scan_repo_ops_logs(ops_log_dir)
+        except Exception as e:
+            lines.append(f"> ⚠️ 复盘检查点扫描失败: {e}")
+            lines.append("")
+
+    # 附加章节：规则异常标红（优先诊断清单）
+    if ga4_ops_data is not None or reminders_scan is not None:
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            from ops_anomalies import detect_ops_anomalies, format_markdown_anomalies
+
+            anomalies = detect_ops_anomalies(ga4_ops_data, reminders_scan)
+            anom_md = format_markdown_anomalies(anomalies, section_num=str(next_sec))
+            if anom_md:
+                lines.append(anom_md)
+                next_sec += 1
+        except Exception as e:
+            lines.append(f"> ⚠️ 规则异常标红生成失败: {e}")
+            lines.append("")
+
     # 附加章节：GA4 精细化运营（设备/渠道/国家/AI来源/核心漏斗/互推）
     ga4_ops_md = getattr(args, "ga4_ops_md", None)
     if ga4_ops_md and Path(ga4_ops_md).exists():
@@ -692,20 +733,15 @@ def generate_report(args) -> str:
             lines.append("")
 
     # 附加章节：统一台账到期复盘检查点提醒（只读扫描）
-    ops_log_dir = getattr(args, "ops_log_dir", None)
-    if ops_log_dir and Path(ops_log_dir).exists():
+    if reminders_scan is not None:
         try:
-            script_dir = str(Path(__file__).resolve().parent)
-            if script_dir not in sys.path:
-                sys.path.insert(0, script_dir)
-            from ops_log_reminders import format_markdown_reminders, scan_repo_ops_logs
+            from ops_log_reminders import format_markdown_reminders
 
-            scan = scan_repo_ops_logs(ops_log_dir)
-            rem_md = format_markdown_reminders(scan, section_num=str(next_sec))
+            rem_md = format_markdown_reminders(reminders_scan, section_num=str(next_sec))
             if rem_md:
                 lines.append(rem_md)
         except Exception as e:
-            lines.append(f"> ⚠️ 复盘检查点扫描失败: {e}")
+            lines.append(f"> ⚠️ 复盘检查点渲染失败: {e}")
             lines.append("")
 
     return "\n".join(lines)
@@ -721,6 +757,7 @@ def main():
     parser.add_argument("--out",      required=True, help="输出 Markdown 文件路径")
     parser.add_argument("--bing-dir", default=None,  help="Bing 数据目录（可选），由 fetch_bing.py 生成")
     parser.add_argument("--ga4-ops-md", default=None, help="GA4 精细化运营 Markdown 片段路径（可选），由 ga4_ops_query.py 生成")
+    parser.add_argument("--ga4-ops-json", default=None, help="GA4 精细化运营 JSON 路径（可选），用于生成规则异常标红")
     parser.add_argument("--ops-log-dir", default=None, help="仓库根目录路径（可选），扫描统一复盘台账中的到期检查点")
     args = parser.parse_args()
 

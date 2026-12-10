@@ -11,6 +11,7 @@ SEO 报表基础设施仓库，集中管理所有项目通用的 SEO 周报自�
 scripts/
   check_google_status.py      # Google Search Status Dashboard 算法窗口精准判别（区分 Preannounced / Rolling out / Stabilizing / Clear）
   ga4_ops_query.py            # GA4 Data API REST 只读多维查询（设备/渠道/国家/AI来源/核心漏斗/互推CTR/A/B实验）
+  ops_anomalies.py            # 零 Token 成本规则异常标红（流量/互动/端差/漏斗断层/低互推CTR/收入/逾期复盘）
   ops_log_reminders.py        # 统一复盘台账扫描器（自动识别 reports/ops-log.md 中的 ⏳ 待复盘 检查点）
   seo_gate.py                 # 上线前 6 项 SEO 红绿灯门禁（零依赖，含 AI 摘要资格/X-Robots-Tag/robots.txt/CSR 空壳/JSON-LD 校验）
   seo_health_monitor.py       # HTTP / GSC 抓取收录 / Sitemap / GSC+GA4 流量异动监控

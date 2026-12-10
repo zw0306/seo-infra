@@ -10,6 +10,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import ops_anomalies as anom
 import ops_log_reminders as rem
 import seo_weekly_summary as summary
 
@@ -98,6 +99,79 @@ class TestOpsLogReminders(unittest.TestCase):
         combined = summary._append_section_before_footer(base_msg, sec)
         self.assertTrue(combined.endswith("完整报告见附件 👆"))
         self.assertIn("GA4 精细化运营快照", combined)
+
+    def test_detect_ops_anomalies_and_formatting(self):
+        ga4_ops = {
+            "overview": {
+                "summary": {
+                    "sessions": {"current": 1500, "previous": 2000, "delta_pct": -25.0},
+                    "engagementRate_pct": {"current": 46.5, "previous": 53.7, "delta_pp": -7.2},
+                    "totalRevenue": {"current": 12.0, "previous": 20.0, "delta_pct": -40.0},
+                }
+            },
+            "by_device": {
+                "rows": [
+                    {"deviceCategory": "desktop", "sessions": 900, "engagementRate_pct": 72.5},
+                    {"deviceCategory": "mobile", "sessions": 600, "engagementRate_pct": 64.1},
+                ]
+            },
+            "funnel": {
+                "steps": [
+                    {"event": "page_view", "users": 214, "drop_pct": 0.0},
+                    {"event": "sign_up", "users": 11, "drop_pct": 94.86},
+                    {"event": "begin_checkout", "users": 0, "drop_pct": 100.0},
+                ]
+            },
+            "promo_funnel": {
+                "steps": [
+                    {"event": "promo_impression", "users": 5000, "step_conv_pct": 100.0},
+                    {"event": "promo_click", "users": 10, "step_conv_pct": 0.20},
+                ]
+            },
+        }
+        reminders = {"due": [{"review_date": "2026-12-08", "overdue_days": 2, "summary": "check play_again"}]}
+        alerts = anom.detect_ops_anomalies(ga4_ops, reminders)
+        codes = {a["code"] for a in alerts}
+        self.assertEqual(
+            codes,
+            {"traffic_drop", "engagement_drop", "revenue_drop", "device_gap", "funnel_steep_drop", "promo_low_ctr", "overdue_review"},
+        )
+        # P0 alerts must sort before P1
+        severities = [a["severity"] for a in alerts]
+        self.assertEqual(severities, sorted(severities, key=lambda s: 0 if s == "P0" else 1))
+
+        tg = anom.format_telegram_anomalies(alerts)
+        self.assertIn("本周异常标红", tg)
+        self.assertIn("🔴", tg)
+        md = anom.format_markdown_anomalies(alerts, section_num="10")
+        self.assertIn("## 10. 🚨 本周异常标红", md)
+        self.assertIn("`begin_checkout`", md)
+
+    def test_detect_ops_anomalies_silent_when_healthy(self):
+        healthy = {
+            "overview": {
+                "summary": {
+                    "sessions": {"current": 3000, "previous": 2500, "delta_pct": 20.0},
+                    "engagementRate_pct": {"current": 72.0, "previous": 68.0, "delta_pp": 4.0},
+                    "totalRevenue": {"current": 20.0, "previous": 18.0, "delta_pct": 11.1},
+                }
+            },
+            "by_device": {
+                "rows": [
+                    {"deviceCategory": "desktop", "sessions": 1600, "engagementRate_pct": 73.0},
+                    {"deviceCategory": "mobile", "sessions": 1400, "engagementRate_pct": 71.0},
+                ]
+            },
+            "funnel": {
+                "steps": [
+                    {"event": "page_view", "users": 2500, "drop_pct": 0.0},
+                    {"event": "quiz_start", "users": 2000, "drop_pct": 20.0},
+                    {"event": "quiz_complete", "users": 1900, "drop_pct": 5.0},
+                ]
+            },
+        }
+        self.assertEqual(anom.detect_ops_anomalies(healthy, {"due": []}), [])
+        self.assertEqual(anom.format_telegram_anomalies([]), "")
 
 
 if __name__ == "__main__":
