@@ -19,6 +19,7 @@ import json
 import argparse
 import re
 import os
+import sys
 import math
 from datetime import datetime, timedelta, date
 from pathlib import Path
@@ -232,7 +233,7 @@ def analyze_topic_clusters(query_rows: list) -> tuple:
     unique_texts = list(query_stats.keys())
     if len(unique_texts) < 8:
         print("  ⚠️  查询词过少，跳过聚类")
-        return []
+        return [], False
 
     query_to_cluster = {}
     semantic_ok = False

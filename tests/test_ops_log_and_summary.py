@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -172,6 +174,64 @@ class TestOpsLogReminders(unittest.TestCase):
         }
         self.assertEqual(anom.detect_ops_anomalies(healthy, {"due": []}), [])
         self.assertEqual(anom.format_telegram_anomalies([]), "")
+
+    def test_generate_weekly_markdown_renders_anomalies_and_reminders(self):
+        script = Path(__file__).resolve().parent.parent / "scripts" / "generate_weekly_markdown.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gsc_this = root / "gsc_this.json"
+            gsc_last = root / "gsc_last.json"
+            ga4_ops = root / "ga4_ops.json"
+            out_md = root / "out.md"
+            (root / "reports").mkdir()
+            (root / "reports/ops-log.md").write_text(
+                "| 2026-12-01 | UI | tweak | ⏳ 待复盘 (2026-12-05) 检查转化率 |\n",
+                encoding="utf-8",
+            )
+            gsc_payload = {
+                "date_range": {"start": "2026-12-03", "end": "2026-12-09"},
+                "totals": {"clicks": 100, "impressions": 1000, "ctr": 10.0, "position": 5.0},
+                "rows": [
+                    {"query": "sample tool", "page": "https://example.com/", "clicks": 100, "impressions": 1000, "ctr": 10.0, "position": 5.0}
+                ],
+            }
+            gsc_this.write_text(json.dumps(gsc_payload), encoding="utf-8")
+            gsc_last.write_text(json.dumps(gsc_payload), encoding="utf-8")
+            ga4_ops.write_text(
+                json.dumps(
+                    {
+                        "overview": {
+                            "summary": {
+                                "sessions": {"current": 600, "previous": 1000, "delta_pct": -40.0},
+                                "engagementRate_pct": {"current": 70.0, "previous": 71.0, "delta_pp": -1.0},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--gsc-this", str(gsc_this),
+                    "--gsc-last", str(gsc_last),
+                    "--ga4-ops-json", str(ga4_ops),
+                    "--ops-log-dir", str(root),
+                    "--domain", "example.com",
+                    "--out", str(out_md),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            text = out_md.read_text(encoding="utf-8")
+            self.assertNotIn("name 'sys' is not defined", text)
+            self.assertNotIn("复盘检查点扫描失败", text)
+            self.assertNotIn("规则异常标红生成失败", text)
+            self.assertIn("本周异常标红", text)
+            self.assertIn("复盘检查点提醒", text)
 
 
 if __name__ == "__main__":
