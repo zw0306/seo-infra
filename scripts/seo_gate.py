@@ -61,7 +61,7 @@ from urllib.parse import urljoin, urlparse
 DEFAULT_CONFIG: dict[str, Any] = {
     "tool_words_min_red": 40,
     "tool_words_min_warn": 80,
-    "tool_words_warn": 1200,
+    "tool_words_warn": 1500,
     "tool_words_red": 2000,
     "content_words_warn": 350,
     "content_words_red": 200,
