@@ -743,6 +743,66 @@ class TestAlertReconcileAndTelegram(unittest.TestCase):
         self.assertEqual(resolved_stale, [])
         self.assertEqual(state_stale, {})
 
+    def test_non_inspectable_machine_urls_excluded_from_target_urls_and_retired(self) -> None:
+        self.assertTrue(mon.is_inspectable_page_url("https://krillion-game.app/"))
+        self.assertTrue(mon.is_inspectable_page_url("https://krillion-game.app/noillirk/"))
+        self.assertTrue(mon.is_inspectable_page_url("https://krillion-game.app/guide.html"))
+        self.assertFalse(mon.is_inspectable_page_url("https://krillion-game.app/sitemap-index.xml"))
+        self.assertFalse(mon.is_inspectable_page_url("https://krillion-game.app/sitemap-0.xml"))
+        self.assertFalse(mon.is_inspectable_page_url("https://krillion-game.app/robots.txt"))
+        self.assertFalse(mon.is_inspectable_page_url("https://krillion-game.app/ads.txt"))
+        self.assertFalse(mon.is_inspectable_page_url("https://krillion-game.app/api/dives/latest.json"))
+
+        urls = mon.build_target_urls(
+            domain="krillion-game.app",
+            explicit_urls=["/noillirk/", "/sitemap-index.xml", "/robots.txt"],
+            snapshot_top_urls=["https://krillion-game.app/sitemap-0.xml"],
+            live_top_urls=["https://krillion-game.app/archive/"],
+            active_alerts={
+                "gsc_sitemaps:submitted_drop": {"url": "https://krillion-game.app/sitemap-index.xml"},
+                "http:sitemap:/sitemap-index.xml": {"url": "https://krillion-game.app/sitemap-index.xml"},
+                "http:robots_error": {"url": "https://krillion-game.app/robots.txt"},
+                "gsc_inspect:status:/sitemap-index.xml": {"url": "https://krillion-game.app/sitemap-index.xml"},
+                "gsc_inspect:status:/puffer-party/": {"url": "https://krillion-game.app/puffer-party/"},
+            },
+            max_urls=10,
+        )
+        self.assertEqual(
+            urls,
+            [
+                "https://krillion-game.app/",
+                "https://krillion-game.app/noillirk/",
+                "https://krillion-game.app/puffer-party/",
+                "https://krillion-game.app/archive/",
+            ],
+        )
+
+        # Legacy cached false-positive gsc_inspect alert on sitemap-index.xml is quietly retired
+        now = datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc)
+        prev_active = {
+            "gsc_inspect:status:/sitemap-index.xml": {
+                "key": "gsc_inspect:status:/sitemap-index.xml",
+                "probe": "gsc_inspect",
+                "severity": "P0",
+                "title": "GSC 收录巡检异常: /sitemap-index.xml",
+                "detail": "URL is unknown to Google",
+                "url": "https://krillion-game.app/sitemap-index.xml",
+                "signature": "NEUTRAL:URL is unknown to Google",
+                "first_seen": "2026-12-15T07:44:00Z",
+                "last_notified": "2026-12-15T07:44:00Z",
+            }
+        }
+        to_notify, resolved, new_state = mon.reconcile_alerts(
+            [],
+            {"active_alerts": prev_active},
+            now,
+            {"gsc_inspect"},
+            set(),
+        )
+        self.assertEqual(to_notify, [])
+        self.assertEqual(resolved, [])
+        self.assertEqual(new_state, {})
+
 
 if __name__ == "__main__":
     unittest.main()

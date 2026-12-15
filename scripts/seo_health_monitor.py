@@ -125,6 +125,45 @@ def clean_domain(raw_domain: str) -> str:
     return text.strip("/").lower()
 
 
+NON_INSPECTABLE_EXTENSIONS: tuple[str, ...] = (
+    ".xml",
+    ".txt",
+    ".json",
+    ".webmanifest",
+    ".ico",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".css",
+    ".js",
+    ".mjs",
+    ".map",
+    ".gz",
+    ".zip",
+)
+
+PINNABLE_ALERT_KEY_PREFIXES: tuple[str, ...] = (
+    "gsc_inspect:",
+    "gsc_traffic:page:",
+    "http:url:",
+    "http:noindex:",
+    "http:canonical:",
+)
+
+
+def is_inspectable_page_url(url: str) -> bool:
+    """Return False for non-HTML machine/feed/asset URLs (e.g. sitemap XML, robots.txt)."""
+    if not url:
+        return False
+    path = (urlparse(url).path or "/").strip().lower()
+    if path.endswith(NON_INSPECTABLE_EXTENSIONS):
+        return False
+    return True
+
+
 def normalize_target_url(raw: str, domain: str) -> str | None:
     """Normalize a relative path or URL into an https URL belonging to domain."""
     item = raw.strip()
@@ -199,7 +238,7 @@ def build_target_urls(
     seen: set[str] = set()
 
     def add(candidate: str | None) -> None:
-        if not candidate or candidate in seen:
+        if not candidate or candidate in seen or not is_inspectable_page_url(candidate):
             return
         seen.add(candidate)
         ordered.append(candidate)
@@ -208,8 +247,11 @@ def build_target_urls(
     for raw in explicit_urls:
         add(normalize_target_url(raw, domain))
 
-    # Keep any currently alerting URL pinned even if its traffic temporarily drops to zero.
-    for alert_info in active_alerts.values():
+    # Keep any currently alerting web-page URL pinned even if its traffic temporarily drops to zero.
+    # Never pin sitemap/robots/site-level alerts (e.g. gsc_sitemaps:*, http:sitemap:*) into URL Inspection.
+    for alert_key, alert_info in active_alerts.items():
+        if not str(alert_key).startswith(PINNABLE_ALERT_KEY_PREFIXES):
+            continue
         alert_url = alert_info.get("url")
         if alert_url:
             add(normalize_target_url(str(alert_url), domain))
@@ -857,6 +899,8 @@ def check_gsc_inspection(
     failed_urls: dict[str, str] = {}
 
     for idx, url in enumerate(urls):
+        if not is_inspectable_page_url(url):
+            continue
         if idx > 0 and delay > 0:
             time.sleep(delay)
         try:
@@ -1413,6 +1457,10 @@ def reconcile_alerts(
             continue
         probe = old.get("probe", "")
         url = old.get("url", "")
+        if probe == "gsc_inspect" and url and not is_inspectable_page_url(url):
+            # Retire legacy false-positive URL Inspection alerts on non-HTML files (e.g. sitemap XML)
+            # quietly without emitting a misleading "recovered" notice.
+            continue
         probe_ok = probe in completed_probes
         url_inspect_failed = probe == "gsc_inspect" and url in failed_inspect_urls
         key_unverified = probe in probe_keys_map and key not in probe_keys_map[probe]
