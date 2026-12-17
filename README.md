@@ -16,6 +16,7 @@ scripts/
   seo_gate.py                 # 上线前 6 项 SEO 红绿灯门禁（零依赖，含 AI 摘要资格/X-Robots-Tag/robots.txt/CSR 空壳/JSON-LD 校验）
   seo_health_monitor.py       # HTTP / GSC 抓取收录 / Sitemap / GSC+GA4 流量异动监控
   seo_weekly_summary.py       # Telegram 极简摘要生成
+  site_registry.py            # 站群注册表读取与只读一致性巡检（复用 ~/.config/site-ops/sites.json）
   generate_weekly_markdown.py # 语义聚类深度周报生成（支持 CTR 异常词分析 + 趋势 Section）
   patch_report_escaping.py    # claude-seo 热修复补丁
   fetch_bing.py               # Bing Webmaster Tools 数据拉取
@@ -23,6 +24,8 @@ scripts/
 tests/
   test_seo_gate.py            # 上线前 SEO 红绿灯门禁单元测试
   test_seo_health_monitor.py  # 监控脚本单元测试
+  test_site_registry.py       # 站群注册表与一致性巡检单元测试
+sites.example.json            # 私有站点注册表模板（复制到 ~/.config/site-ops/sites.json，勿提交真站数据）
 ```
 
 ## 如何在新项目中接入
@@ -198,6 +201,23 @@ python3 scripts/similarweb_keywords.py analyze docs/keywords/krillion-keywords-2
 # 本地按需直查（自动复用 ~/.config/claude-seo/google-api.json）
 python3 scripts/ga4_ops_query.py --site krillion-game.app --report daily-brief --days 7
 python3 scripts/ops_log_reminders.py --repo-dir /path/to/your-site --format telegram
+```
+
+### 统一站点注册表与只读一致性巡检（`site_registry.py`）
+
+与 `ga4_ops_query.py` 共用本机私有真源 `~/.config/site-ops/sites.json`（可通过 `--sites-config` 或 `SEO_SITES_CONFIG` 覆盖），并自动合并 `~/.config/claude-seo/google-api.json` 中的 GA4/GSC 映射。由于本仓库为公开仓库，**仓库内仅保留脱敏模板 `sites.example.json`**，真实 `sites.json` 已加入 `.gitignore` 防止误提交：
+
+```bash
+# 首次初始化（如尚未创建）
+mkdir -p ~/.config/site-ops && cp sites.example.json ~/.config/site-ops/sites.json
+
+# 查看已登记站点
+python3 scripts/site_registry.py list
+
+# 全量只读巡检（校验 workflow、ops-log、归档新鲜度及跨数据源漂移；不修改文件、不联网）
+python3 scripts/site_registry.py audit \
+  --repos-dir ~/Documents/GitHub \
+  --backlinks-db ~/Documents/GitHub/backlink-auto/backlink-platform/data/backlinks.db
 ```
 
 ### 运行单元测试

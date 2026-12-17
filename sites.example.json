@@ -1,0 +1,105 @@
+{
+  "_comment": "复制到本机私有路径 ~/.config/site-ops/sites.json 使用（严禁提交到任何 Git 仓库，seo-infra 为公开仓库）。ga4_property_id 与 gsc 会自动从 ~/.config/claude-seo/google-api.json 合并读取，也可在此按需覆盖；status/monetization/expected_workflows/ignore 为可选字段。",
+  "ignore": {
+    "domains": [
+      "example-ignored.com"
+    ],
+    "repos": [
+      "example-ignored"
+    ]
+  },
+  "sites": {
+    "example-game.app": {
+      "repo": "/path/to/example-game",
+      "status": "active",
+      "stack": "astro-cf",
+      "archetype": "free-game-adsense",
+      "monetization": "ads",
+      "log_file": "reports/ops-log.md",
+      "clarity_script": "scripts/clarity-analyzer.mjs",
+      "expected_workflows": [
+        "seo-weekly-report.yml",
+        "seo-monitor.yml"
+      ],
+      "goal_event": "game_complete",
+      "funnel_steps": [
+        "page_view",
+        "game_start",
+        "game_complete",
+        "play_again"
+      ],
+      "promo_steps": [
+        "promo_impression",
+        "promo_click"
+      ]
+    },
+    "example-quiz.org": {
+      "repo": "/path/to/example-quiz",
+      "status": "active",
+      "stack": "astro-cf",
+      "archetype": "free-quiz-adsense",
+      "monetization": "ads",
+      "log_file": "reports/ops-log.md",
+      "expected_workflows": [
+        "seo-weekly-report.yml",
+        "seo-monitor.yml"
+      ],
+      "goal_event": "quiz_complete",
+      "funnel_steps": [
+        "page_view",
+        "quiz_start",
+        "quiz_complete",
+        "quiz_result_action"
+      ],
+      "promo_steps": [
+        "promo_impression",
+        "promo_click"
+      ]
+    },
+    "example-tool.org": {
+      "repo": "/path/to/example-tool",
+      "status": "active",
+      "stack": "nextjs-opennext-cf",
+      "archetype": "free-tool-adsense",
+      "monetization": "ads",
+      "log_file": "reports/ops-log.md",
+      "expected_workflows": [
+        "seo-weekly-report.yml",
+        "seo-monitor.yml"
+      ],
+      "goal_event": "tool_complete",
+      "funnel_steps": [
+        "page_view",
+        "tool_start",
+        "tool_complete"
+      ]
+    },
+    "example-saas.com": {
+      "repo": "/path/to/example-saas",
+      "status": "active",
+      "stack": "tanstack-cf",
+      "archetype": "paid-saas-subscription",
+      "monetization": "saas",
+      "log_file": "reports/ops-log.md",
+      "expected_workflows": [
+        "seo-weekly-report.yml",
+        "seo-monitor.yml"
+      ],
+      "goal_event": "sign_up",
+      "funnel_steps": [
+        "page_view",
+        "sign_up",
+        "begin_checkout",
+        "purchase"
+      ]
+    },
+    "example-legacy.com": {
+      "repo": "/path/to/example-legacy",
+      "status": "paused",
+      "stack": "nextjs-cf",
+      "archetype": "paid-saas-subscription",
+      "monetization": "saas",
+      "notes": "暂停迭代，不触发活跃站周报/监控缺失告警"
+    }
+  }
+}
