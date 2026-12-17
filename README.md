@@ -12,7 +12,8 @@ scripts/
   check_google_status.py      # Google Search Status Dashboard 算法窗口精准判别（区分 Preannounced / Rolling out / Stabilizing / Clear）
   ga4_ops_query.py            # GA4 Data API REST 只读多维查询（设备/渠道/国家/AI来源/核心漏斗/互推CTR/A/B实验）
   ops_anomalies.py            # 零 Token 成本规则异常标红（流量/互动/端差/漏斗断层/低互推CTR/收入/逾期复盘）
-  ops_log_reminders.py        # 统一复盘台账扫描器（自动识别 reports/ops-log.md 中的 ⏳ 待复盘 检查点）
+  ops_log_reminders.py        # 统一复盘台账扫描器（自动识别 reports/ops-log.md 中的 ⏳ 待复盘/待跟进 检查点）
+  portfolio_dashboard.py      # 极简跨站总览页生成器（离线单页 HTML / JSON / Markdown）
   seo_gate.py                 # 上线前 6 项 SEO 红绿灯门禁（零依赖，含 AI 摘要资格/X-Robots-Tag/robots.txt/CSR 空壳/JSON-LD 校验）
   seo_health_monitor.py       # HTTP / GSC 抓取收录 / Sitemap / GSC+GA4 流量异动监控
   seo_weekly_summary.py       # Telegram 极简摘要生成
@@ -25,7 +26,9 @@ tests/
   test_seo_gate.py            # 上线前 SEO 红绿灯门禁单元测试
   test_seo_health_monitor.py  # 监控脚本单元测试
   test_site_registry.py       # 站群注册表与一致性巡检单元测试
+  test_portfolio_dashboard.py # 跨站总览页生成器单元测试
 sites.example.json            # 私有站点注册表模板（复制到 ~/.config/site-ops/sites.json，勿提交真站数据）
+revenue.example.json          # 私有手动收入台账模板（可选，复制到 ~/.config/site-ops/revenue.json）
 ```
 
 ## 如何在新项目中接入
@@ -218,6 +221,24 @@ python3 scripts/site_registry.py list
 python3 scripts/site_registry.py audit \
   --repos-dir ~/Documents/GitHub \
   --backlinks-db ~/Documents/GitHub/backlink-auto/backlink-platform/data/backlinks.db
+```
+
+### 极简跨站总览页（`portfolio_dashboard.py`）
+
+只读聚合 Google 算法窗口状态（`check_google_status.py`）、各站 `reports/ops-log.md` 待复盘/待跟进检查点、各仓库最新两期 `reports/archive/YYYY-MM-DD/` 归档（GSC + 环比、GA4 Ops + 漏斗 + 互推 CTR、索引抽检、P0/P1 异常）、可选外链库（`backlinks.db` 只读计数）与可选手动收入台账（`~/.config/site-ops/revenue.json`）。默认输出到 `~/.config/site-ops/portfolio.html`（零外部 CDN 请求、完全离线可打开；`portfolio.html` / `revenue.json` 已加入 `.gitignore`）：
+
+```bash
+# 生成离线总览页并自动打开浏览器
+python3 scripts/portfolio_dashboard.py \
+  --repos-dir ~/Documents/GitHub \
+  --backlinks-db ~/Documents/GitHub/backlink-auto/backlink-platform/data/backlinks.db \
+  --open
+
+# 离线输出 Markdown（适合贴进对话或 Telegram）
+python3 scripts/portfolio_dashboard.py --no-network --format markdown
+
+# 可选：启用收入列
+cp revenue.example.json ~/.config/site-ops/revenue.json
 ```
 
 ### 运行单元测试

@@ -38,9 +38,9 @@ LOG_CANDIDATES = [
     "seo/log.md",
 ]
 
-# Matches: ⏳ 待复盘 (2026-12-15) | ⏳ 待复盘（2026-12-15） | PENDING REVIEW (2026-12-15) | [REVIEW 2026-12-15]
+# Matches: ⏳ 待复盘 (2026-12-15) | ⏳ 待跟进（2026-12-15） | PENDING REVIEW (2026-12-15) | [REVIEW 2026-12-15]
 REVIEW_TAG_RE = re.compile(
-    r"(?:⏳\s*待复盘\s*[（(]\s*(\d{4}-\d{2}-\d{2})\s*[）)]|"
+    r"(?:⏳\s*待(?:复盘|跟进)\s*[（(]\s*(\d{4}-\d{2}-\d{2})\s*[）)]|"
     r"PENDING\s+REVIEW\s*[（(]\s*(\d{4}-\d{2}-\d{2})\s*[）)]|"
     r"\[REVIEW\s+(\d{4}-\d{2}-\d{2})\])",
     re.IGNORECASE,

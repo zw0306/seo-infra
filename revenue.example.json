@@ -1,0 +1,14 @@
+{
+  "_comment": "复制到本机私有路径 ~/.config/site-ops/revenue.json 使用（严禁提交到任何 Git 仓库）。按月（YYYY-MM）或周（YYYY-MM-DD）录入估算收入即可。",
+  "currency": "USD",
+  "periods": {
+    "2026-11": {
+      "example-game.app": { "ads": 38.0, "saas": 0, "note": "AdSense" },
+      "example-saas.com": { "ads": 0, "saas": 95.0, "note": "Stripe 净收" }
+    },
+    "2026-12": {
+      "example-game.app": { "ads": 46.5, "saas": 0, "note": "AdSense MTD" },
+      "example-saas.com": { "ads": 0, "saas": 120.0, "note": "Stripe MTD" }
+    }
+  }
+}
