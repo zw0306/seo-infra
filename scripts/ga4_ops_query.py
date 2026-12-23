@@ -1192,6 +1192,152 @@ def report_pages(
     }
 
 
+def _enrich_ad_row(r: dict[str, Any]) -> dict[str, Any]:
+    """Attach derived AdSense monetization metrics (imp/sess, CTR, eCPM, Session RPM, $/UV)."""
+    sess = int(r.get("sessions", 0) or 0)
+    users = int(r.get("totalUsers", 0) or 0)
+    pv = int(r.get("screenPageViews", 0) or 0)
+    imp = int(r.get("publisherAdImpressions", 0) or 0)
+    clk = int(r.get("publisherAdClicks", 0) or 0)
+    rev = float(r.get("totalAdRevenue", 0.0) or 0.0)
+    r["publisherAdImpressions"] = imp
+    r["publisherAdClicks"] = clk
+    r["totalAdRevenue"] = round(rev, 2)
+    r["ctr_pct"] = round(clk / imp * 100.0, 2) if imp > 0 else 0.0
+    r["ecpm"] = round(rev / imp * 1000.0, 2) if imp > 0 else 0.0
+    if "sessions" in r:
+        r["sessions"] = sess
+        r["imp_per_session"] = round(imp / sess, 2) if sess > 0 else 0.0
+        r["session_rpm"] = round(rev / sess * 1000.0, 2) if sess > 0 else 0.0
+    if "screenPageViews" in r:
+        r["screenPageViews"] = pv
+        r["pv_per_session"] = round(pv / sess, 2) if sess > 0 else 0.0
+        r["imp_per_pv"] = round(imp / pv, 2) if pv > 0 else 0.0
+    if "totalUsers" in r:
+        r["totalUsers"] = users
+        r["rev_per_uv"] = round(rev / users, 5) if users > 0 else 0.0
+    return r
+
+
+def report_ad_monetization(
+    client: GA4RestClient,
+    property_id: str,
+    days: int,
+    limit: int = 8,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """Deep AdSense monetization diagnostics (returns has_ad_data=False cleanly for non-ad/unapproved sites)."""
+    win = compute_date_windows(days, end_date)
+    date_ranges = [{"startDate": win["start"], "endDate": win["end"]}]
+
+    tot_mets = [
+        {"name": "sessions"},
+        {"name": "totalUsers"},
+        {"name": "screenPageViews"},
+        {"name": "publisherAdImpressions"},
+        {"name": "publisherAdClicks"},
+        {"name": "totalAdRevenue"},
+    ]
+    tot_rows = parse_ga4_rows(client.run_report(property_id, {"dateRanges": date_ranges, "metrics": tot_mets}))
+    totals_raw = dict(tot_rows[0]) if tot_rows else {}
+    imp_tot = int(totals_raw.get("publisherAdImpressions", 0) or 0)
+    rev_tot = float(totals_raw.get("totalAdRevenue", 0.0) or 0.0)
+
+    if imp_tot <= 0 and rev_tot <= 0:
+        return {
+            "report": "ad-monetization",
+            "property_id": property_id,
+            "window": {"start": win["start"], "end": win["end"]},
+            "has_ad_data": False,
+            "summary": _enrich_ad_row({
+                "sessions": int(totals_raw.get("sessions", 0) or 0),
+                "totalUsers": int(totals_raw.get("totalUsers", 0) or 0),
+                "screenPageViews": int(totals_raw.get("screenPageViews", 0) or 0),
+                "publisherAdImpressions": 0,
+                "publisherAdClicks": 0,
+                "totalAdRevenue": 0.0,
+            }),
+        }
+
+    summary = _enrich_ad_row(totals_raw)
+
+    def _q(dims: list[str], mets: list[str], order_met: str, row_limit: int, dim_filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        body: dict[str, Any] = {
+            "dateRanges": date_ranges,
+            "dimensions": [{"name": d} for d in dims],
+            "metrics": [{"name": m} for m in mets],
+            "orderBys": [{"metric": {"metricName": order_met}, "desc": True}],
+            "limit": row_limit,
+        }
+        if dim_filter:
+            body["dimensionFilter"] = dim_filter
+        return [_enrich_ad_row(r) for r in parse_ga4_rows(client.run_report(property_id, body))]
+
+    ad_mets = ["publisherAdImpressions", "publisherAdClicks", "totalAdRevenue"]
+    full_mets = ["sessions", "totalUsers", "screenPageViews", "publisherAdImpressions", "publisherAdClicks", "totalAdRevenue"]
+
+    by_format = _q(["adFormat"], ad_mets, "totalAdRevenue", 10)
+    by_unit_device = _q(["adUnitName", "deviceCategory"], ad_mets, "totalAdRevenue", 12)
+
+    # Roll up adUnitName across devices for accurate share & anomaly detection
+    unit_acc: dict[str, dict[str, Any]] = {}
+    for row in _q(["adUnitName"], ad_mets, "publisherAdImpressions", 15):
+        uname = str(row.get("adUnitName") or "(not set)")
+        agg = unit_acc.setdefault(uname, {
+            "adUnitName": uname,
+            "publisherAdImpressions": 0,
+            "publisherAdClicks": 0,
+            "totalAdRevenue": 0.0,
+        })
+        agg["publisherAdImpressions"] += int(row.get("publisherAdImpressions") or 0)
+        agg["publisherAdClicks"] += int(row.get("publisherAdClicks") or 0)
+        agg["totalAdRevenue"] += float(row.get("totalAdRevenue") or 0.0)
+    by_unit = sorted([_enrich_ad_row(v) for v in unit_acc.values()], key=lambda x: x["publisherAdImpressions"], reverse=True)
+    for u in by_unit:
+        u["imp_share_pct"] = round(u["publisherAdImpressions"] / imp_tot * 100.0, 1) if imp_tot > 0 else 0.0
+        u["rev_share_pct"] = round(u["totalAdRevenue"] / rev_tot * 100.0, 1) if rev_tot > 0 else 0.0
+
+    by_device = _q(["deviceCategory"], full_mets, "sessions", 5)
+    by_channel = _q(["sessionDefaultChannelGroup"], full_mets, "sessions", 8)
+    by_country = _q(["country"], full_mets, "sessions", limit)
+    by_landing = _q(["landingPage"], full_mets, "sessions", limit)
+
+    top_country_detail: dict[str, Any] = {}
+    top_country_row = next((c for c in by_country if c.get("country") and c.get("country") != "(not set)"), None)
+    if top_country_row and int(top_country_row.get("sessions") or 0) >= 50:
+        tc_name = str(top_country_row["country"])
+        tc_filter = string_filter_expr("country", tc_name, "EXACT")
+        tc_by_os = _q(["operatingSystem"], ["sessions", "publisherAdImpressions", "publisherAdClicks", "totalAdRevenue"], "sessions", 6, tc_filter)
+        tc_by_device = _q(["deviceCategory"], ["sessions", "screenPageViews", "publisherAdImpressions", "publisherAdClicks", "totalAdRevenue"], "sessions", 4, tc_filter)
+        tc_by_format = _q(["adFormat"], ad_mets, "totalAdRevenue", 6, tc_filter)
+        top_country_detail = {
+            "country": tc_name,
+            "sessions": int(top_country_row["sessions"]),
+            "totalAdRevenue": top_country_row["totalAdRevenue"],
+            "ecpm": top_country_row["ecpm"],
+            "session_rpm": top_country_row["session_rpm"],
+            "by_os": tc_by_os,
+            "by_device": tc_by_device,
+            "by_format": tc_by_format,
+        }
+
+    return {
+        "report": "ad-monetization",
+        "property_id": property_id,
+        "window": {"start": win["start"], "end": win["end"]},
+        "has_ad_data": True,
+        "summary": summary,
+        "by_format": by_format,
+        "by_unit": by_unit[:10],
+        "by_unit_device": by_unit_device,
+        "by_device": by_device,
+        "by_channel": by_channel,
+        "by_country": by_country,
+        "by_landing": by_landing,
+        "top_country_detail": top_country_detail,
+    }
+
+
 def report_daily_brief(
     client: GA4RestClient,
     property_id: str,
@@ -1217,6 +1363,12 @@ def report_daily_brief(
         out["funnel"] = report_funnel(client, property_id, steps, days, end_date=end_date)
     if promo_steps and len(promo_steps) >= 2:
         out["promo_funnel"] = report_funnel(client, property_id, promo_steps, days, end_date=end_date)
+    try:
+        ad_data = report_ad_monetization(client, property_id, days, limit=8, end_date=end_date)
+        if ad_data.get("has_ad_data"):
+            out["ad_monetization"] = ad_data
+    except GA4ApiError:
+        pass
     return out
 
 
@@ -1366,6 +1518,82 @@ def render_markdown(data: dict[str, Any], site_label: str = "") -> str:
             rows.append(row)
         return f"## {title_prefix}落地页表现（{w['start']} ~ {w['end']}）\n\n" + _md_table(headers, rows)
 
+    if rtype == "ad-monetization":
+        w = data["window"]
+        if not data.get("has_ad_data"):
+            return f"## {title_prefix}AdSense 变现诊断（{w['start']} ~ {w['end']}）\n\n_（本期无 AdSense 展示或广告收入数据）_"
+        s = data["summary"]
+        out = [
+            f"## {title_prefix}AdSense 变现诊断（{w['start']} ~ {w['end']}）",
+            "",
+            (
+                f"- **核心变现指标**：会话 {s['sessions']:,} | 展示 {s['publisherAdImpressions']:,}（{s['imp_per_session']}/会话）"
+                f" | 点击 {s['publisherAdClicks']:,}（CTR {s['ctr_pct']}%）"
+                f" | 收入 **${s['totalAdRevenue']:.2f}**"
+                f" | eCPM **${s['ecpm']:.2f}** | Session RPM **${s['session_rpm']:.2f}** | 每 UV 价值 **${s['rev_per_uv']:.5f}**"
+            ),
+            "",
+            "### 按广告形态（adFormat）",
+            _md_table(
+                ["形态", "展示", "点击", "CTR", "收入", "eCPM"],
+                [[r["adFormat"], r["publisherAdImpressions"], r["publisherAdClicks"], f"{r['ctr_pct']}%", f"${r['totalAdRevenue']:.2f}", f"${r['ecpm']:.2f}"] for r in data.get("by_format", [])],
+            ),
+            "",
+            "### 按广告位汇总（adUnitName）",
+            _md_table(
+                ["广告位", "展示(占比)", "点击", "CTR", "收入(占比)", "eCPM"],
+                [
+                    [
+                        r["adUnitName"],
+                        f"{r['publisherAdImpressions']} ({r['imp_share_pct']}%)",
+                        r["publisherAdClicks"],
+                        f"{r['ctr_pct']}%",
+                        f"${r['totalAdRevenue']:.2f} ({r['rev_share_pct']}%)",
+                        f"${r['ecpm']:.2f}",
+                    ]
+                    for r in data.get("by_unit", [])[:8]
+                ],
+            ),
+            "",
+            "### 国家变现拆解（Top）",
+            _md_table(
+                ["国家", "会话", "pv/s", "imp/s", "收入", "eCPM", "sRPM", "$/UV"],
+                [[r["country"], r["sessions"], r["pv_per_session"], r["imp_per_session"], f"${r['totalAdRevenue']:.2f}", f"${r['ecpm']:.2f}", f"${r['session_rpm']:.2f}", f"${r['rev_per_uv']:.5f}"] for r in data.get("by_country", [])],
+            ),
+            "",
+            "### 设备与落地页变现（Top）",
+            _md_table(
+                ["设备", "会话", "pv/s", "imp/s", "CTR", "收入", "eCPM", "sRPM"],
+                [[r["deviceCategory"], r["sessions"], r["pv_per_session"], r["imp_per_session"], f"{r['ctr_pct']}%", f"${r['totalAdRevenue']:.2f}", f"${r['ecpm']:.2f}", f"${r['session_rpm']:.2f}"] for r in data.get("by_device", [])],
+            ),
+            "",
+            _md_table(
+                ["落地页", "会话", "pv/s", "imp/s", "收入", "eCPM", "sRPM"],
+                [[r["landingPage"], r["sessions"], r["pv_per_session"], r["imp_per_session"], f"${r['totalAdRevenue']:.2f}", f"${r['ecpm']:.2f}", f"${r['session_rpm']:.2f}"] for r in data.get("by_landing", [])[:8]],
+            ),
+        ]
+        tc = data.get("top_country_detail") or {}
+        if tc.get("country"):
+            out += [
+                "",
+                f"### 头号国家交叉切片：{tc['country']}（{tc['sessions']:,} 会话，${tc['totalAdRevenue']:.2f}，eCPM ${tc['ecpm']:.2f}，sRPM ${tc['session_rpm']:.2f}）",
+                _md_table(
+                    ["操作系统", "会话", "展示", "imp/s", "收入", "eCPM", "sRPM"],
+                    [[r["operatingSystem"], r["sessions"], r["publisherAdImpressions"], r["imp_per_session"], f"${r['totalAdRevenue']:.2f}", f"${r['ecpm']:.2f}", f"${r['session_rpm']:.2f}"] for r in tc.get("by_os", [])],
+                ),
+                "",
+                _md_table(
+                    ["设备", "会话", "imp/s", "收入", "eCPM", "sRPM"],
+                    [[r["deviceCategory"], r["sessions"], r["imp_per_session"], f"${r['totalAdRevenue']:.2f}", f"${r['ecpm']:.2f}", f"${r['session_rpm']:.2f}"] for r in tc.get("by_device", [])],
+                ),
+                "",
+                _md_table(
+                    ["广告形态", "展示", "点击", "CTR", "收入", "eCPM"],
+                    [[r["adFormat"], r["publisherAdImpressions"], r["publisherAdClicks"], f"{r['ctr_pct']}%", f"${r['totalAdRevenue']:.2f}", f"${r['ecpm']:.2f}"] for r in tc.get("by_format", [])],
+                ),
+            ]
+        return "\n".join(out)
+
     if rtype == "daily-brief":
         sections = [
             render_markdown(data["overview"], site_label),
@@ -1379,6 +1607,8 @@ def render_markdown(data: dict[str, Any], site_label: str = "") -> str:
             sections.append(render_markdown(data["funnel"], site_label))
         if "promo_funnel" in data:
             sections.append(render_markdown(data["promo_funnel"], f"{site_label} 站内互推" if site_label else "站内互推"))
+        if "ad_monetization" in data:
+            sections.append(render_markdown(data["ad_monetization"], site_label))
         return "\n\n---\n\n".join(sections)
 
     return json.dumps(data, ensure_ascii=False, indent=2)
@@ -1391,7 +1621,7 @@ def render_markdown(data: dict[str, Any], site_label: str = "") -> str:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Read-only GA4 Data API ops query tool (REST, zero gRPC).")
     p.add_argument("--report", required=True, choices=[
-        "overview", "breakdown", "ai-referrals", "funnel", "experiment", "pages", "daily-brief", "list-properties"
+        "overview", "breakdown", "ai-referrals", "funnel", "experiment", "pages", "ad-monetization", "daily-brief", "list-properties"
     ])
     p.add_argument("--property", help="Numeric GA4 property ID (e.g. 412345678)")
     p.add_argument("--site", help="Domain mapped in ~/.config/site-ops/sites.json")
@@ -1468,6 +1698,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif args.report == "pages":
                 result = report_pages(client, pid, args.days, args.limit, args.page_prefix, goal, args.end_date)
+            elif args.report == "ad-monetization":
+                result = report_ad_monetization(client, pid, args.days, args.limit, args.end_date)
             elif args.report == "daily-brief":
                 result = report_daily_brief(client, pid, args.days, steps, goal, args.end_date, args.fee_pct, args.fee_fixed, promo_steps=promo_steps)
             else:

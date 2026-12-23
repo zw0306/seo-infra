@@ -554,6 +554,17 @@ def build_ga4_ops_section(data: dict) -> str:
         lines.append(f"• GA4 收入：${float(rev_curr):.2f}{d_str}")
         added = True
 
+    # 6. AdSense 变现效率（仅 has_ad_data 时显示）
+    ad_mon = data.get("ad_monetization") or {}
+    if ad_mon.get("has_ad_data"):
+        ad_s = ad_mon.get("summary") or {}
+        lines.append(
+            f"• 广告变现：eCPM ${float(ad_s.get('ecpm') or 0):.2f} | "
+            f"sRPM ${float(ad_s.get('session_rpm') or 0):.2f} | "
+            f"每UV ${float(ad_s.get('rev_per_uv') or 0):.5f}"
+        )
+        added = True
+
     return "\n".join(lines) if added else ""
 
 

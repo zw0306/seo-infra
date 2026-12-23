@@ -36,15 +36,20 @@ on:
         required: false
         type: string
         default: ""
+      send_telegram:
+        description: "是否推送 Telegram 摘要和周报附件（默认 true；已接入本地 AI 会诊的重点站可设 false 实现静默存档）"
+        required: false
+        type: boolean
+        default: true
     secrets:
       GOOGLE_API_KEY:
         required: true
       GOOGLE_SERVICE_ACCOUNT_JSON:
         required: true
       TELEGRAM_BOT_TOKEN:
-        required: true
+        required: false
       TELEGRAM_TARGET_CHAT:
-        required: true
+        required: false
       BING_API_KEY:
         required: false
 
@@ -95,6 +100,7 @@ jobs:
           GA4_FUNNEL_STEPS: ${{ inputs.ga4_funnel_steps }}
           GA4_GOAL_EVENT: ${{ inputs.ga4_goal_event }}
           GA4_PROMO_STEPS: ${{ inputs.ga4_promo_steps }}
+          SEND_TELEGRAM: ${{ inputs.send_telegram }}
         run: |
           WORKSPACE=$GITHUB_WORKSPACE
           INFRA_SCRIPTS="$GITHUB_WORKSPACE/.seo-infra/scripts"
@@ -269,20 +275,24 @@ jobs:
             $MARKDOWN_EXTRA_ARGS || echo "⚠️ Markdown 周报生成失败，不阻断主流程"
 
           # 11. 发送 Telegram 文字摘要
-          TELEGRAM_TEXT=$(cat "$TMP_DIR/telegram.txt")
-          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-              -d chat_id="${TELEGRAM_TARGET_CHAT}" \
-              -d parse_mode="Markdown" \
-              --data-urlencode "text=${TELEGRAM_TEXT}" > /dev/null
-          echo "✅ Telegram 文字摘要已发送"
+          if [ "$SEND_TELEGRAM" = "true" ] && [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_TARGET_CHAT" ]; then
+            TELEGRAM_TEXT=$(cat "$TMP_DIR/telegram.txt")
+            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                -d chat_id="${TELEGRAM_TARGET_CHAT}" \
+                -d parse_mode="Markdown" \
+                --data-urlencode "text=${TELEGRAM_TEXT}" > /dev/null
+            echo "✅ Telegram 文字摘要已发送"
 
-          # 12. 发送 Markdown 周报到 Telegram
-          if [ -f "$REPORT_DIR/$REPORT_NAME_MD" ]; then
-            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
-              -F chat_id="${TELEGRAM_TARGET_CHAT}" \
-              -F document=@"$REPORT_DIR/$REPORT_NAME_MD" \
-              -F caption="📋 SEO 深度周报（语义聚类版）· $DOMAIN · $(date +%Y-%m-%d)" > /dev/null
-            echo "✅ Telegram Markdown 周报已发送"
+            # 12. 发送 Markdown 周报到 Telegram
+            if [ -f "$REPORT_DIR/$REPORT_NAME_MD" ]; then
+              curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+                -F chat_id="${TELEGRAM_TARGET_CHAT}" \
+                -F document=@"$REPORT_DIR/$REPORT_NAME_MD" \
+                -F caption="📋 SEO 深度周报（语义聚类版）· $DOMAIN · $(date +%Y-%m-%d)" > /dev/null
+              echo "✅ Telegram Markdown 周报已发送"
+            fi
+          else
+            echo "🔇 send_telegram=$SEND_TELEGRAM，静默存档模式：跳过 Telegram 推送"
           fi
 
           # 13. 更新快照（本周 → 成为下周的上周）

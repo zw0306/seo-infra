@@ -208,6 +208,79 @@ class TestGA4OpsQuery(unittest.TestCase):
         self.assertIn("站内互推", md)
         self.assertEqual(brief["overview"]["summary"]["estNetRevenue"]["current"], 16.63)
 
+    def test_report_ad_monetization_with_and_without_data(self):
+        class EmptyAdClient:
+            def run_report(self, pid, body):
+                return {"dimensionHeaders": [], "metricHeaders": [], "rows": []}
+
+        empty = mod.report_ad_monetization(EmptyAdClient(), "123456789", 7)
+        self.assertFalse(empty["has_ad_data"])
+        self.assertIn("无 AdSense 展示或广告收入数据", mod.render_markdown(empty, "example.com"))
+
+        class AdClient:
+            def run_report(self, pid, body):
+                dims = [d["name"] for d in body.get("dimensions", [])]
+                mets = [m["name"] for m in body.get("metrics", [])]
+                def make_row(dv, mv):
+                    return {
+                        "dimensionValues": [{"value": str(x)} for x in dv],
+                        "metricValues": [{"value": str(x)} for x in mv],
+                    }
+                hdrs = [{"name": m, "type": "TYPE_FLOAT" if "Revenue" in m else "TYPE_INTEGER"} for m in mets]
+                dim_hdrs = [{"name": d} for d in dims]
+                if not dims:
+                    return {"dimensionHeaders": [], "metricHeaders": hdrs, "rows": [make_row([], [1000, 600, 2000, 1500, 10, 10.0])]}
+                if dims == ["adFormat"]:
+                    return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": [
+                        make_row(["ANCHOR"], [400, 5, 6.0]),
+                        make_row(["ON_PAGE"], [1100, 5, 4.0]),
+                    ]}
+                if dims == ["adUnitName"]:
+                    return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": [
+                        make_row(["below-game-horiz"], [800, 1, 1.0]),
+                        make_row(["(not set)"], [700, 9, 9.0]),
+                    ]}
+                if dims == ["adUnitName", "deviceCategory"]:
+                    return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": [
+                        make_row(["(not set)", "mobile"], [400, 5, 6.0]),
+                    ]}
+                if dims == ["country"]:
+                    return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": [
+                        make_row(["United States"], [700, 400, 1400, 900, 6, 7.0]),
+                    ]}
+                if dims == ["operatingSystem"]:
+                    return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": [
+                        make_row(["Chrome OS"], [250, 120, 0, 0.3]),
+                        make_row(["iOS"], [450, 780, 6, 6.7]),
+                    ]}
+                if dims == ["deviceCategory"]:
+                    return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": [
+                        make_row(["desktop"], [600, 350, 1200, 800, 2, 3.0][:len(mets)]),
+                    ]}
+                if dims == ["sessionDefaultChannelGroup"]:
+                    return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": [
+                        make_row(["Organic Search"], [700, 400, 1400, 1000, 6, 7.0]),
+                    ]}
+                if dims == ["landingPage"]:
+                    return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": [
+                        make_row(["/archive"], [200, 150, 600, 500, 4, 4.0]),
+                    ]}
+                return {"dimensionHeaders": dim_hdrs, "metricHeaders": hdrs, "rows": []}
+
+        res = mod.report_ad_monetization(AdClient(), "123456789", 7)
+        self.assertTrue(res["has_ad_data"])
+        self.assertAlmostEqual(res["summary"]["ecpm"], 6.67, places=2)
+        self.assertAlmostEqual(res["summary"]["session_rpm"], 10.0, places=2)
+        self.assertEqual(res["by_unit"][0]["adUnitName"], "below-game-horiz")
+        self.assertAlmostEqual(res["by_unit"][0]["imp_share_pct"], 53.3, places=1)
+        self.assertEqual(res["top_country_detail"]["country"], "United States")
+        self.assertEqual(res["top_country_detail"]["by_os"][0]["operatingSystem"], "Chrome OS")
+        md = mod.render_markdown(res, "example.com")
+        self.assertIn("AdSense 变现诊断", md)
+        self.assertIn("below-game-horiz", md)
+        self.assertIn("Chrome OS", md)
+        self.assertIn("Session RPM", md)
+
 
 if __name__ == "__main__":
     unittest.main()

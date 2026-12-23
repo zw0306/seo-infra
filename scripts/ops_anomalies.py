@@ -17,6 +17,8 @@ Rules (conservative thresholds to suppress small-sample noise):
   5. promo_low_ctr      : promo_impression >= 300 users & CTR < 0.30% (🟡)
   6. revenue_drop       : totalRevenue delta <= -25% (🔴) or <= -15% (🟡), prev >= $10
   7. overdue_review     : due/overdue `⏳ 待复盘` checkpoints in ops-log (🔴)
+  8. low_ecpm_unit      : manual ad unit >= 25% of impressions & eCPM < 50% of site avg (🟡)
+  9. low_fill_os        : top-country OS >= 20% of sessions (>=100) & imp/sess < 0.8 (🟡)
 """
 
 from __future__ import annotations
@@ -173,6 +175,61 @@ def detect_ops_anomalies(
             "action": "在本地用 site-daily-ops 核验数据并回填统一台账 ✅/❌/➖ 结论",
         })
 
+    # 8 & 9. AdSense monetization efficiency rules (silent when no ad data)
+    ad = data.get("ad_monetization")
+    if isinstance(ad, dict) and ad.get("has_ad_data"):
+        ad_sum = ad.get("summary") or {}
+        tot_imp = int(ad_sum.get("publisherAdImpressions") or 0)
+        site_ecpm = float(ad_sum.get("ecpm") or 0.0)
+        if tot_imp >= 500 and site_ecpm > 0:
+            by_unit = ad.get("by_unit") or []
+            weak_units = []
+            for u in by_unit:
+                uname = str(u.get("adUnitName") or "")
+                if not uname or uname == "(not set)":
+                    continue
+                u_imp = int(u.get("publisherAdImpressions") or 0)
+                u_ecpm = float(u.get("ecpm") or 0.0)
+                imp_share = u_imp / tot_imp
+                if u_imp >= 200 and imp_share >= 0.25 and u_ecpm < site_ecpm * 0.5:
+                    weak_units.append((imp_share, uname, u_imp, float(u.get("totalAdRevenue") or 0.0), u_ecpm))
+            if weak_units:
+                weak_units.sort(reverse=True)
+                share, uname, u_imp, u_rev, u_ecpm = weak_units[0]
+                alerts.append({
+                    "severity": "P1",
+                    "code": "low_ecpm_unit",
+                    "message": (
+                        f"低效广告位 `{uname}` 占 {share * 100:.1f}% 展示（{u_imp:,} 次）"
+                        f"但 eCPM 仅 ${u_ecpm:.2f}（全站均值 ${site_ecpm:.2f}，收入 ${u_rev:.2f}）"
+                    ),
+                    "action": "检查 Active View 可见率；考虑下线/上移该低效位或测激励广告替代",
+                })
+
+        top_c = ad.get("top_country_detail") or {}
+        tc_name = str(top_c.get("country") or "")
+        tc_sess = int(top_c.get("sessions") or 0)
+        if tc_name and tc_sess >= 200:
+            for os_row in top_c.get("by_os") or []:
+                os_name = str(os_row.get("operatingSystem") or "")
+                if not os_name or os_name == "(not set)":
+                    continue
+                o_sess = int(os_row.get("sessions") or 0)
+                o_imp_s = float(os_row.get("imp_per_session") or 0.0)
+                o_srpm = float(os_row.get("session_rpm") or 0.0)
+                share = o_sess / tc_sess
+                if o_sess >= 100 and share >= 0.20 and o_imp_s < 0.8:
+                    alerts.append({
+                        "severity": "P1",
+                        "code": "low_fill_os",
+                        "message": (
+                            f"{tc_name} 的 `{os_name}` 占 {share * 100:.1f}% 会话（{o_sess:,}）"
+                            f"但展示/会话仅 {o_imp_s:.2f}（sRPM ${o_srpm:.2f}）"
+                        ),
+                        "action": "疑似校园本/广告拦截人群稀释，评估周中 vs 周末趋势与激励变现",
+                    })
+                    break
+
     alerts.sort(key=lambda a: 0 if a["severity"] == "P0" else 1)
     return alerts
 
@@ -202,8 +259,8 @@ def format_markdown_anomalies(alerts: list[dict[str, str]], section_num: str | N
     ]
     for a in alerts:
         badge = "🔴 P0" if a["severity"] == "P0" else "🟡 P1"
-        lines.append(
-            f"| {badge} | {a['message'].replace('|', '\\|')} | {a['action'].replace('|', '\\|')} |"
-        )
+        safe_msg = a["message"].replace("|", "\\|")
+        safe_act = a["action"].replace("|", "\\|")
+        lines.append(f"| {badge} | {safe_msg} | {safe_act} |")
     lines.append("")
     return "\n".join(lines)

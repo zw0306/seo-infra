@@ -238,15 +238,17 @@ def format_markdown_reminders(scan: dict[str, Any], section_num: str | None = No
     ]
     for item in due:
         badge = f"🔴 逾期 {item['overdue_days']} 天" if item["overdue_days"] > 0 else "🔴 今日到期"
+        safe_summary = item["summary"].replace("|", "\\|")
         lines.append(
             f"| {badge} | `{item['review_date']}` | `{item['origin_date'] or '—'}` | "
-            f"{item['summary'].replace('|', '\\|')} | `{item['source']}#L{item['line']}` |"
+            f"{safe_summary} | `{item['source']}#L{item['line']}` |"
         )
     for item in upcoming:
         badge = f"⏳ {item['days_until']} 天后"
+        safe_summary = item["summary"].replace("|", "\\|")
         lines.append(
             f"| {badge} | `{item['review_date']}` | `{item['origin_date'] or '—'}` | "
-            f"{item['summary'].replace('|', '\\|')} | `{item['source']}#L{item['line']}` |"
+            f"{safe_summary} | `{item['source']}#L{item['line']}` |"
         )
     lines.append("")
     return "\n".join(lines)

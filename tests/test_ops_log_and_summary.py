@@ -175,6 +175,32 @@ class TestOpsLogReminders(unittest.TestCase):
         self.assertEqual(anom.detect_ops_anomalies(healthy, {"due": []}), [])
         self.assertEqual(anom.format_telegram_anomalies([]), "")
 
+    def test_detect_adsense_monetization_anomalies(self):
+        ga4_ops = {
+            "ad_monetization": {
+                "has_ad_data": True,
+                "summary": {"publisherAdImpressions": 10000, "ecpm": 1.00},
+                "by_unit": [
+                    {"adUnitName": "(not set)", "publisherAdImpressions": 4000, "totalAdRevenue": 7.50, "ecpm": 1.88},
+                    {"adUnitName": "below-game-horiz", "publisherAdImpressions": 4500, "totalAdRevenue": 1.35, "ecpm": 0.30},
+                ],
+                "top_country_detail": {
+                    "country": "United States",
+                    "sessions": 2000,
+                    "by_os": [
+                        {"operatingSystem": "Chrome OS", "sessions": 650, "imp_per_session": 0.55, "session_rpm": 0.20},
+                        {"operatingSystem": "iOS", "sessions": 800, "imp_per_session": 1.60, "session_rpm": 2.10},
+                    ],
+                },
+            }
+        }
+        alerts = anom.detect_ops_anomalies(ga4_ops, {"due": []})
+        codes = {a["code"] for a in alerts}
+        self.assertEqual(codes, {"low_ecpm_unit", "low_fill_os"})
+        md = anom.format_markdown_anomalies(alerts, section_num="9")
+        self.assertIn("below-game-horiz", md)
+        self.assertIn("Chrome OS", md)
+
     def test_generate_weekly_markdown_renders_anomalies_and_reminders(self):
         script = Path(__file__).resolve().parent.parent / "scripts" / "generate_weekly_markdown.py"
         with tempfile.TemporaryDirectory() as tmp:
