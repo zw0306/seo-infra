@@ -10,6 +10,7 @@ SEO 报表基础设施仓库，集中管理所有项目通用的 SEO 周报自�
   seo-monitor-core.yml      # SEO 异常健康监控与告警（Reusable Workflow）
 scripts/
   check_google_status.py      # Google Search Status Dashboard 算法窗口精准判别（区分 Preannounced / Rolling out / Stabilizing / Clear）
+  google_ads_keywords.py      # Google Ads Keyword Planner API (REST v26) 按需拓词 / 月搜趋势 / GSC 机会词加权（30天 SQLite 缓存 + 1 QPS 节流）
   google_weekly_fetch.py      # 原生纯 REST Google API 采集器（GSC overall + generativeAi[web/webMultimodal] / URL Inspection / GA4 / PSI，零上游 CLI 依赖）
   ga4_ops_query.py            # GA4 Data API REST 只读多维查询（设备/渠道/国家/AI来源/核心漏斗/互推CTR/A/B实验）
   ops_anomalies.py            # 零 Token 成本规则异常标红（流量/互动/端差/漏斗断层/低互推CTR/收入/逾期复盘）
@@ -23,12 +24,14 @@ scripts/
   fetch_bing.py               # Bing Webmaster Tools 数据拉取
   report_bing.py              # Bing SEO 月报生成（含 GSC 双引擎对比）
 tests/
+  test_google_ads_keywords.py # Google Ads 关键词工具（缓存/限流/拓词/GSC 联动）单元测试
   test_google_weekly_fetch.py # 原生 Google REST 采集器与 GSC Generative AI 报表集成单元测试
   test_seo_gate.py            # 上线前 SEO 红绿灯门禁单元测试
   test_seo_health_monitor.py  # 监控脚本单元测试
   test_site_registry.py       # 站群注册表与一致性巡检单元测试
   test_portfolio_dashboard.py # 跨站总览页生成器单元测试
 sites.example.json            # 私有站点注册表模板（复制到 ~/.config/site-ops/sites.json，勿提交真站数据）
+google-ads.example.json       # 私有 Google Ads 配置模板（复制到 ~/.config/site-ops/google-ads.json，勿提交真账号与 token）
 revenue.example.json          # 私有手动收入台账模板（可选，复制到 ~/.config/site-ops/revenue.json）
 ```
 
@@ -194,6 +197,24 @@ SIMILARWEB_MIRROR_URL="http://<mirror-host>:<port>" python3 scripts/similarweb_k
 
 # 3. 离线分析已有词表并生成 Gate 6 关键词配置草稿
 python3 scripts/similarweb_keywords.py analyze docs/keywords/krillion-keywords-2026-11.json --max-kd 10 --emit-gate-draft seo-gate-keywords.draft.json
+```
+
+### Google Ads 关键词规划工具按需查询（`google_ads_keywords.py`）
+
+直连 Google Ads REST API `v26`（`KeywordPlanIdeaService`，2026-09-09 后已无需旧版 `developer-token`，需 GCP 项目开通 Basic/Standard Access），纯 `google-auth` + `requests`，内置 **30 天本地 SQLite 缓存**（`~/.cache/seo-infra/google_ads_keywords.sqlite`）与 **1 QPS 节流 + 429/5xx 退避重试**：
+
+```bash
+# 首次配置私有凭证指针（勿提交到 Git）
+cp google-ads.example.json ~/.config/site-ops/google-ads.json
+
+# 1. 种子词 / URL / 竞品域名拓词，导出 JSON+CSV 并生成 Gate 6 词表草稿
+python3 scripts/google_ads_keywords.py ideas "piano sheet music" --geo US --lang en --limit 200 --out-dir docs/keywords --emit-gate-draft seo-gate-keywords.draft.json
+
+# 2. 批量查已知词表的精确月搜、12 月趋势与 CPC（命中缓存自动跳过 API）
+python3 scripts/google_ads_keywords.py metrics "piano sheet music" "roblox piano sheets" --geo US --lang en
+
+# 3. 直读站点最新 GSC 归档，为排名 4–20 机会词补月搜天花板与 CPC，并可选挖缺口词
+python3 scripts/google_ads_keywords.py enrich-gsc --repo /path/to/your-site --min-pos 4 --max-pos 20 --top 50 --expand-top 3
 ```
 
 ### GA4 精细化运营简报与统一复盘台账（`ga4_ops_query.py` & `ops_log_reminders.py`）

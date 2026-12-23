@@ -5,6 +5,9 @@ __pycache__/
 .DS_Store
 sites.json
 sites.local.json
+google-ads.json
+google-ads.local.json
+token_ads.json
 revenue.json
 revenue.local.json
 portfolio.html
