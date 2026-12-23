@@ -135,6 +135,58 @@ def _parse_gsc(latest_dir: Path, prev_dir: Path | None) -> tuple[dict[str, Any] 
     }, None
 
 
+def _parse_gsc_ai(latest_dir: Path, gsc: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Parse archived gsc-ai.json (scope='generativeAi', web + webMultimodal)."""
+    data = _read_json_safe(latest_dir / "gsc-ai.json")
+    if not data or data.get("error"):
+        return None
+    web = data.get("web") if isinstance(data.get("web"), dict) else None
+    mm = data.get("web_multimodal") if isinstance(data.get("web_multimodal"), dict) else None
+    if web is None and mm is None:
+        return None
+
+    web_clicks = int(round(_num(web.get("clicks")) or 0)) if web else 0
+    web_impr = int(round(_num(web.get("impressions")) or 0)) if web else 0
+    web_prev_clicks = int(round(_num(web.get("prev_clicks")))) if (web and _num(web.get("prev_clicks")) is not None) else None
+    web_ctr = _num(web.get("ctr")) if web else None
+    web_delta = _num(web.get("clicks_delta_pct")) if web else None
+    share_c = _num(web.get("share_of_overall_clicks_pct")) if web else None
+    share_i = _num(web.get("share_of_overall_impressions_pct")) if web else None
+    if share_c is None and gsc and gsc.get("clicks", 0) > 0:
+        share_c = round(web_clicks / gsc["clicks"] * 100.0, 2)
+    if share_i is None and gsc and gsc.get("impressions", 0) > 0:
+        share_i = round(web_impr / gsc["impressions"] * 100.0, 2)
+
+    mm_clicks = int(round(_num(mm.get("clicks")) or 0)) if mm else 0
+    mm_impr = int(round(_num(mm.get("impressions")) or 0)) if mm else 0
+    mm_delta = _num(mm.get("clicks_delta_pct")) if mm else None
+
+    top_pages = []
+    if web and isinstance(web.get("top_pages"), list):
+        for p in web["top_pages"][:5]:
+            if isinstance(p, dict) and p.get("page"):
+                top_pages.append({
+                    "page": str(p["page"]),
+                    "clicks": int(round(_num(p.get("clicks")) or 0)),
+                    "impressions": int(round(_num(p.get("impressions")) or 0)),
+                })
+
+    return {
+        "web_clicks": web_clicks,
+        "web_impressions": web_impr,
+        "web_ctr_pct": round(web_ctr, 2) if web_ctr is not None else None,
+        "web_clicks_prev": web_prev_clicks,
+        "web_clicks_delta_pct": round(web_delta, 1) if web_delta is not None else None,
+        "share_clicks_pct": round(share_c, 2) if share_c is not None else None,
+        "share_impressions_pct": round(share_i, 2) if share_i is not None else None,
+        "mm_clicks": mm_clicks,
+        "mm_impressions": mm_impr,
+        "mm_clicks_delta_pct": round(mm_delta, 1) if mm_delta is not None else None,
+        "has_multimodal": mm is not None,
+        "top_pages": top_pages,
+    }
+
+
 def _parse_ga4(latest_dir: Path, goal_event: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Return (normalized_ga4_summary, raw_ga4_ops_dict_or_None)."""
     ops = _read_json_safe(latest_dir / "ga4-ops.json")
@@ -407,6 +459,13 @@ def build_portfolio_data(
     tot_gsc_clicks = 0
     tot_gsc_curr_matched = 0
     tot_gsc_prev_matched = 0
+    tot_gsc_ai_clicks = 0
+    tot_gsc_ai_impr = 0
+    tot_gsc_ai_curr_matched = 0
+    tot_gsc_ai_prev_matched = 0
+    tot_gsc_ai_overall_denom = 0
+    tot_gsc_ai_mm_clicks = 0
+    tot_gsc_ai_mm_impr = 0
     tot_ga4_sessions = 0
     tot_ga4_curr_matched = 0
     tot_ga4_prev_matched = 0
@@ -425,6 +484,7 @@ def build_portfolio_data(
 
         gsc = None
         gsc_error = None
+        gsc_ai = None
         ga4 = None
         ga4_ops_raw = None
         inspection = None
@@ -439,6 +499,7 @@ def build_portfolio_data(
                 latest_dir = repo_path / "reports" / "archive" / latest_arch
                 prev_dir = repo_path / "reports" / "archive" / prev_arch if prev_arch else None
                 gsc, gsc_error = _parse_gsc(latest_dir, prev_dir)
+                gsc_ai = _parse_gsc_ai(latest_dir, gsc)
                 ga4, ga4_ops_raw = _parse_ga4(latest_dir, goal_event)
                 inspection = _parse_inspection(latest_dir)
 
@@ -497,6 +558,16 @@ def build_portfolio_data(
                 if gsc["clicks_prev"] is not None:
                     tot_gsc_curr_matched += gsc["clicks"]
                     tot_gsc_prev_matched += gsc["clicks_prev"]
+            if gsc_ai:
+                tot_gsc_ai_clicks += gsc_ai["web_clicks"]
+                tot_gsc_ai_impr += gsc_ai["web_impressions"]
+                tot_gsc_ai_mm_clicks += gsc_ai["mm_clicks"]
+                tot_gsc_ai_mm_impr += gsc_ai["mm_impressions"]
+                if gsc_ai["web_clicks_prev"] is not None:
+                    tot_gsc_ai_curr_matched += gsc_ai["web_clicks"]
+                    tot_gsc_ai_prev_matched += gsc_ai["web_clicks_prev"]
+                if gsc and gsc["clicks"] > 0:
+                    tot_gsc_ai_overall_denom += gsc["clicks"]
             if ga4:
                 tot_ga4_sessions += ga4["sessions"]
                 if ga4["sessions_prev"] is not None:
@@ -527,6 +598,7 @@ def build_portfolio_data(
             "is_stale": is_stale,
             "gsc": gsc,
             "gsc_error": gsc_error,
+            "gsc_ai": gsc_ai,
             "ga4": ga4,
             "inspection": inspection,
             "backlinks": bl,
@@ -576,6 +648,7 @@ def build_portfolio_data(
         "upcoming_days": upcoming_days,
         "registry_path": str(registry_path),
         "google_status": google_status,
+        "has_gsc_ai": any(s["gsc_ai"] is not None for s in sites_out),
         "has_backlinks_db": bl_stats is not None,
         "has_revenue": rev_summary is not None,
         "revenue_summary": rev_summary,
@@ -585,6 +658,12 @@ def build_portfolio_data(
             "ignored_domains": reg_audit["summary"].get("ignored_domains", 0),
             "gsc_clicks": tot_gsc_clicks,
             "gsc_clicks_delta_pct": _pct_delta(tot_gsc_curr_matched, tot_gsc_prev_matched) if tot_gsc_prev_matched > 0 else None,
+            "gsc_ai_clicks": tot_gsc_ai_clicks,
+            "gsc_ai_impressions": tot_gsc_ai_impr,
+            "gsc_ai_clicks_delta_pct": _pct_delta(tot_gsc_ai_curr_matched, tot_gsc_ai_prev_matched) if tot_gsc_ai_prev_matched > 0 else None,
+            "gsc_ai_share_pct": round(tot_gsc_ai_clicks / tot_gsc_ai_overall_denom * 100.0, 1) if tot_gsc_ai_overall_denom > 0 else None,
+            "gsc_ai_mm_clicks": tot_gsc_ai_mm_clicks,
+            "gsc_ai_mm_impressions": tot_gsc_ai_mm_impr,
             "ga4_sessions": tot_ga4_sessions,
             "ga4_sessions_delta_pct": _pct_delta(tot_ga4_curr_matched, tot_ga4_prev_matched) if tot_ga4_prev_matched > 0 else None,
             "due_checkpoints": tot_due,
@@ -653,12 +732,22 @@ def format_markdown(data: dict[str, Any]) -> str:
         f"- **Google 算法窗口**：`{gs['verdict']}` — {gs['summary']}",
         f"- **活跃站点**：`{t['active_sites']}` | **GSC 周点击**：`{_fmt_int(t['gsc_clicks'])}` {_fmt_delta_text(t['gsc_clicks_delta_pct'])} | **GA4 周会话**：`{_fmt_int(t['ga4_sessions'])}` {_fmt_delta_text(t['ga4_sessions_delta_pct'])} | **待复盘**：逾期 `{t['due_checkpoints']}` / 近 {data['upcoming_days']} 天 `{t['upcoming_checkpoints']}`",
     ]
+    if data.get("has_gsc_ai"):
+        ai_share = f"（占总盘 {t['gsc_ai_share_pct']:.1f}%）" if t.get("gsc_ai_share_pct") is not None else ""
+        mm_part = f" · 多模态 `{_fmt_int(t['gsc_ai_mm_clicks'])}`"
+        lines.append(
+            f"- **GSC AI 搜索（已含在总盘）**：Web AI `{_fmt_int(t['gsc_ai_clicks'])}` {_fmt_delta_text(t.get('gsc_ai_clicks_delta_pct'))}{ai_share}{mm_part}"
+        )
     if data["has_backlinks_db"]:
         lines.append(f"- **外链汇总**：已上墙 `{t['backlinks_live']}` / 待审核 `{t['backlinks_pending']}` / 近 7 天 `+{t['backlinks_recent_7d']}`")
     if data["revenue_summary"]:
         rs = data["revenue_summary"]
         lines.append(f"- **收入（{rs['period']}）**：`{_fmt_money(rs['total'], rs['currency'])}` {_fmt_delta_text(rs['delta_pct'])}")
-    lines.extend(["", "| 站点 | 归档 | GSC 点击 | GA4 会话 | 核心漏斗 | 索引 | Workflow | 告警 |", "| --- | --- | ---: | ---: | ---: | --- | --- | --- |"])
+    show_ai_md = bool(data.get("has_gsc_ai"))
+    if show_ai_md:
+        lines.extend(["", "| 站点 | 归档 | GSC 点击 | GSC AI (Web / 多模态) | GA4 会话 | 核心漏斗 | 索引 | Workflow | 告警 |", "| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |"])
+    else:
+        lines.extend(["", "| 站点 | 归档 | GSC 点击 | GA4 会话 | 核心漏斗 | 索引 | Workflow | 告警 |", "| --- | --- | ---: | ---: | ---: | --- | --- | --- |"])
     for s in data["sites"]:
         arch = f"{s['latest_archive']} ({s['archive_age_days']}d)" if s["latest_archive"] else "—"
         gsc_c = f"{_fmt_int(s['gsc']['clicks'])} {_fmt_delta_text(s['gsc']['clicks_delta_pct'])}".strip() if s["gsc"] else "—"
@@ -667,7 +756,17 @@ def format_markdown(data: dict[str, Any]) -> str:
         ins_c = f"{s['inspection']['pass']}/{s['inspection']['total']}" if s["inspection"] else "—"
         wf_c = f"{s['wf_present']}/{s['wf_expected']}" if s["wf_expected"] else "—"
         al_c = f"P0:{s['p0_count']} P1:{s['p1_count']}" if (s["p0_count"] or s["p1_count"]) else "正常"
-        lines.append(f"| `{s['domain']}` | {arch} | {gsc_c} | {ga4_c} | {fn_c} | {ins_c} | {wf_c} | {al_c} |")
+        if show_ai_md:
+            ai = s.get("gsc_ai")
+            if ai:
+                sh = f" ({ai['share_clicks_pct']:.1f}%)" if ai.get("share_clicks_pct") is not None else ""
+                mm_s = f" / MM:{_fmt_int(ai['mm_clicks'])}" if ai.get("has_multimodal") else ""
+                ai_c = f"{_fmt_int(ai['web_clicks'])}{sh}{mm_s}"
+            else:
+                ai_c = "—"
+            lines.append(f"| `{s['domain']}` | {arch} | {gsc_c} | {ai_c} | {ga4_c} | {fn_c} | {ins_c} | {wf_c} | {al_c} |")
+        else:
+            lines.append(f"| `{s['domain']}` | {arch} | {gsc_c} | {ga4_c} | {fn_c} | {ins_c} | {wf_c} | {al_c} |")
     if data["checkpoints"]:
         lines.extend(["", f"## 待复盘与待跟进（共 {len(data['checkpoints'])} 项）", ""])
         for c in data["checkpoints"]:
@@ -681,6 +780,7 @@ def render_html(data: dict[str, Any], refresh_cmd: str) -> str:
     gs = data["google_status"]
     rs = data["revenue_summary"]
     currency = rs["currency"] if rs else "USD"
+    show_ai = bool(data.get("has_gsc_ai"))
     show_bl = data["has_backlinks_db"]
     show_rev = data["has_revenue"]
 
@@ -698,6 +798,16 @@ def render_html(data: dict[str, Any], refresh_cmd: str) -> str:
     ledger_items = [
         ("活跃站点", str(t["active_sites"]), f"非活跃 {t['inactive_sites']} · 已忽略 {t['ignored_domains']}"),
         ("GSC 周点击", _fmt_int(t["gsc_clicks"]), _delta_span(t["gsc_clicks_delta_pct"]) or '<span class="sub">较上周归档</span>'),
+    ]
+    if show_ai:
+        ai_sub_parts = []
+        if t.get("gsc_ai_clicks_delta_pct") is not None:
+            ai_sub_parts.append(_delta_span(t["gsc_ai_clicks_delta_pct"]))
+        if t.get("gsc_ai_share_pct") is not None:
+            ai_sub_parts.append(f'<span class="sub">占总盘 {t["gsc_ai_share_pct"]:.1f}%</span>')
+        ai_sub_parts.append(f'<span class="sub">多模态 {_fmt_int(t.get("gsc_ai_mm_clicks", 0))}</span>')
+        ledger_items.append(("GSC AI 点击", _fmt_int(t["gsc_ai_clicks"]), " · ".join(ai_sub_parts)))
+    ledger_items.extend([
         ("GA4 周会话", _fmt_int(t["ga4_sessions"]), _delta_span(t["ga4_sessions_delta_pct"]) or '<span class="sub">近 7 天汇总</span>'),
         (
             "待复盘 / 逾期",
@@ -705,7 +815,7 @@ def render_html(data: dict[str, Any], refresh_cmd: str) -> str:
             (f'<span class="delta delta-down">逾期 {t["due_checkpoints"]}</span>' if t["due_checkpoints"] else '<span class="delta delta-up">0 逾期</span>')
             + f' <span class="sub">· 近 {data["upcoming_days"]} 天</span>',
         ),
-    ]
+    ])
     if show_bl:
         ledger_items.append((
             "外链已上墙",
@@ -726,7 +836,7 @@ def render_html(data: dict[str, Any], refresh_cmd: str) -> str:
 
     # Build site rows
     site_rows_html: list[str] = []
-    colspan = 7 + (1 if show_bl else 0) + (1 if show_rev else 0)
+    colspan = 7 + (1 if show_ai else 0) + (1 if show_bl else 0) + (1 if show_rev else 0)
     for idx, s in enumerate(data["sites"]):
         mon = s["monetization"]
         mon_label = {"ads": "广告", "saas": "SaaS", "hybrid": "混合"}.get(mon, mon or "—")
@@ -830,7 +940,29 @@ def render_html(data: dict[str, Any], refresh_cmd: str) -> str:
                 rv_html = '<span class="sub">—</span>'
             extra_cols += f'<td class="num">{rv_html}</td>'
 
-        has_detail = bool(s["anomalies"] or s["registry_findings"] or (s["ga4"] and s["ga4"]["funnel_steps"]))
+        ai_col = ""
+        if show_ai:
+            ai = s.get("gsc_ai")
+            if ai:
+                ai_sub = []
+                if ai.get("share_clicks_pct") is not None:
+                    ai_sub.append(f"占 {ai['share_clicks_pct']:.1f}%")
+                if ai.get("has_multimodal"):
+                    ai_sub.append(f"多模态 {_fmt_int(ai['mm_clicks'])}")
+                ai_html = (
+                    f'<div class="num-main">{_fmt_int(ai["web_clicks"])} {_delta_span(ai.get("web_clicks_delta_pct"))}</div>'
+                    f'<div class="sub">{" · ".join(ai_sub) if ai_sub else "Web AI"}</div>'
+                )
+            else:
+                ai_html = '<span class="sub">—</span>'
+            ai_col = f'<td class="num">{ai_html}</td>'
+
+        has_detail = bool(
+            s["anomalies"]
+            or s["registry_findings"]
+            or (s["ga4"] and s["ga4"]["funnel_steps"])
+            or (s.get("gsc_ai") and s["gsc_ai"].get("top_pages"))
+        )
         pills: list[str] = []
         if s["p0_count"]:
             pills.append(f'<span class="tag tag-danger">P0 {s["p0_count"]}</span>')
@@ -852,6 +984,7 @@ def render_html(data: dict[str, Any], refresh_cmd: str) -> str:
             f'<div class="site-meta"><span class="tag tag-neutral">{_esc(mon_label)}</span>{wf_badge}{status_badge}</div></td>'
             f'<td>{arch_html}</td>'
             f'<td class="num">{gsc_html}</td>'
+            f'{ai_col}'
             f'<td class="num">{ga4_html}</td>'
             f'<td class="num">{funnel_html}</td>'
             f'<td>{ins_html}</td>'
@@ -862,6 +995,15 @@ def render_html(data: dict[str, Any], refresh_cmd: str) -> str:
 
         if has_detail:
             det_blocks: list[str] = []
+            if s.get("gsc_ai") and s["gsc_ai"].get("top_pages"):
+                ai_pages_txt = " · ".join(
+                    f'<code>{_esc("/" + "/".join(p["page"].split("/")[3:]) if "://" in p["page"] else p["page"])}</code> ({_fmt_int(p["clicks"])})'
+                    for p in s["gsc_ai"]["top_pages"][:3]
+                )
+                mm_note = ""
+                if s["gsc_ai"].get("has_multimodal"):
+                    mm_note = f' · 多模态 {_fmt_int(s["gsc_ai"]["mm_clicks"])} 点击 / {_fmt_int(s["gsc_ai"]["mm_impressions"])} 曝光'
+                det_blocks.append(f'<div class="det-line"><strong>GSC AI Top 页：</strong>{ai_pages_txt}{mm_note}</div>')
             if s["ga4"] and s["ga4"]["funnel_steps"]:
                 steps_txt = " → ".join(
                     f'<code>{_esc(st["event"])}</code> {_fmt_int(st["users"])}'
@@ -943,6 +1085,7 @@ def render_html(data: dict[str, Any], refresh_cmd: str) -> str:
         else '<p class="empty">当前无 P0/P1 运营异常或配置缺失。</p>'
     )
 
+    ai_header = '<th class="num" title="已含在 GSC 总盘内（含 Web AI 与 webMultimodal）">GSC AI (7d)</th>' if show_ai else ""
     extra_headers = ""
     if show_bl:
         extra_headers += '<th class="num">外链</th>'
@@ -1376,6 +1519,7 @@ footer {{
             <th>站点</th>
             <th>最新归档</th>
             <th class="num">GSC (7d)</th>
+            {ai_header}
             <th class="num">GA4 (7d)</th>
             <th class="num">核心漏斗</th>
             <th>索引抽检</th>

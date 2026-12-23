@@ -78,70 +78,8 @@ jobs:
           path: ~/.cache/torch/sentence_transformers
           key: st-model-paraphrase-multilingual-MiniLM-L12-v2-v1
 
-      - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y jq curl libpango-1.0-0 libpangoft2-1.0-0 libjpeg-dev libopenjp2-7-dev libffi-dev
-
-      - name: Get claude-seo latest commit
-        id: claude-seo-commit
-        run: echo "commit=$(git ls-remote https://github.com/AgriciDaniel/claude-seo.git HEAD | awk '{print $1}')" >> $GITHUB_OUTPUT
-
-      - name: Cache claude-seo Tool
-        uses: actions/cache@v4
-        with:
-          path: ~/.agents/.claude-seo-upstream
-          key: claude-seo-env-${{ runner.os }}-${{ steps.claude-seo-commit.outputs.commit }}
-          restore-keys: |
-            claude-seo-env-${{ runner.os }}-
-
-      - name: Install claude-seo Tool
-        run: |
-          mkdir -p ~/.agents
-
-          # 判断缓存是否命中
-          if [ ! -d "$HOME/.agents/.claude-seo-upstream/.git" ]; then
-            git clone https://github.com/AgriciDaniel/claude-seo.git ~/.agents/.claude-seo-upstream
-          else
-            echo "命中缓存，更新仓库..."
-            cd ~/.agents/.claude-seo-upstream
-            git pull origin main || true
-            cd -
-          fi
-
-          # 创建全局执行命令
-          mkdir -p ~/.local/bin
-          echo '#!/usr/bin/env bash' > ~/.local/bin/claude-seo
-          echo 'export CLAUDE_SEO_PYTHON="python"' >> ~/.local/bin/claude-seo
-          echo 'exec "$HOME/.agents/.claude-seo-upstream/scripts/claude-seo" "$@"' >> ~/.local/bin/claude-seo
-          chmod +x ~/.local/bin/claude-seo
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-
-          echo "Running claude-seo setup (--skip-browser)..."
-          claude-seo setup --skip-browser
-
-      - name: Configure Google API Environment
-        env:
-          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          SEO_DOMAIN: ${{ inputs.seo_domain }}
-          GA4_PROPERTY_ID: ${{ inputs.ga4_property_id }}
-        run: |
-          mkdir -p ~/.config/claude-seo
-
-          # 1. 写入服务账号密钥文件
-          echo "$GOOGLE_SERVICE_ACCOUNT_JSON" > ~/.config/claude-seo/service-account.json
-
-          # 2. 生成配置文件
-          cat <<EOF > ~/.config/claude-seo/google-api.json
-          {
-            "service_account_path": "$HOME/.config/claude-seo/service-account.json",
-            "api_key": "$GOOGLE_API_KEY",
-            "default_property": "sc-domain:$SEO_DOMAIN",
-            "ga4_property_id": "properties/$GA4_PROPERTY_ID"
-          }
-          EOF
+      - name: Install Core Python Dependencies
+        run: python3 -m pip install google-auth requests
 
       - name: Run SEO Full Report & Push to Telegram
         env:
@@ -149,6 +87,8 @@ jobs:
           PROPERTY: "sc-domain:${{ inputs.seo_domain }}"
           GA4_PROPERTY: "properties/${{ inputs.ga4_property_id }}"
           SEO_NICHE_KEYWORDS: ${{ inputs.seo_niche_keywords }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_TARGET_CHAT: ${{ secrets.TELEGRAM_TARGET_CHAT }}
           BING_API_KEY: ${{ secrets.BING_API_KEY }}
@@ -156,16 +96,14 @@ jobs:
           GA4_GOAL_EVENT: ${{ inputs.ga4_goal_event }}
           GA4_PROMO_STEPS: ${{ inputs.ga4_promo_steps }}
         run: |
-          # 安装必要的 Python 库 (requests 给 fetch_bing.py，google-auth 给 ga4_ops_query.py)
-          python3 -m pip install requests google-auth || true
-
           WORKSPACE=$GITHUB_WORKSPACE
+          INFRA_SCRIPTS="$GITHUB_WORKSPACE/.seo-infra/scripts"
           REPORT_DIR="$WORKSPACE/reports/seo-weekly"
           TMP_DIR="$WORKSPACE/reports/tmp"
           SNAPSHOT_DIR="$WORKSPACE/reports/snapshots"
           mkdir -p "$REPORT_DIR" "$TMP_DIR" "$SNAPSHOT_DIR"
 
-          echo "开始拉取 SEO 数据..."
+          echo "开始拉取 SEO 数据（原生 Google REST API）..."
 
           # 计算统一周报周期（GSC 有 3 天最终数据延迟）
           DATA_END=$(date -d "3 days ago" +%Y-%m-%d)
@@ -174,25 +112,28 @@ jobs:
           LAST_WEEK_START=$(date -d "$LAST_WEEK_END - 6 days" +%Y-%m-%d)
           echo "📅 本周: $THIS_WEEK_START → $DATA_END  上周: $LAST_WEEK_START → $LAST_WEEK_END"
 
-          # 1. GSC 本周完整 7 天数据（显式指定起止日期，避免 --days 7 因 3 天延迟实际只返回 5 天）
-          if ! claude-seo run gsc_query.py query -p "$PROPERTY" \
+          # 1. GSC 本周完整 7 天数据（原生 Search Console REST API，含无维度 totals 与自动翻页）
+          if ! python3 "$INFRA_SCRIPTS/google_weekly_fetch.py" gsc-query -p "$PROPERTY" \
               --start-date "$THIS_WEEK_START" --end-date "$DATA_END" \
-              --json > "$TMP_DIR/gsc.json"; then
-              echo "❌ GSC 拉取失败"; cat "$TMP_DIR/gsc.json"; exit 1
+              --out "$TMP_DIR/gsc.json"; then
+              echo "❌ GSC 拉取失败"; cat "$TMP_DIR/gsc.json" 2>/dev/null || true; exit 1
           fi
 
-          # 2. GA4 7天数据
-          if ! claude-seo run ga4_report.py --property "$GA4_PROPERTY" --days 7 --json > "$TMP_DIR/ga4.json"; then
-              echo "❌ GA4 拉取失败"; cat "$TMP_DIR/ga4.json"; exit 1
+          # 2. GA4 7天自然流量数据（原生 GA4 REST API）
+          if ! python3 "$INFRA_SCRIPTS/google_weekly_fetch.py" ga4-organic \
+              --property "$GA4_PROPERTY" --days 7 \
+              --out "$TMP_DIR/ga4.json"; then
+              echo "❌ GA4 拉取失败"; cat "$TMP_DIR/ga4.json" 2>/dev/null || true; exit 1
           fi
 
-          # 3. PageSpeed 数据（容错处理，避免 500 错误阻断）
-          if ! claude-seo run pagespeed_check.py "https://$DOMAIN/" --json > "$TMP_DIR/psi.json"; then
+          # 3. PageSpeed 数据（容错处理，避免 API 500 错误阻断）
+          if ! python3 "$INFRA_SCRIPTS/google_weekly_fetch.py" pagespeed "https://$DOMAIN/" \
+              --strategies mobile --out "$TMP_DIR/psi.json"; then
               echo "⚠️ PageSpeed 拉取失败 (可能遇到 API 500 错误)，跳过"
               echo "{}" > "$TMP_DIR/psi.json"
           fi
 
-          # 4. 网页收录状态（首页 + 本周 Top 9 流量页）
+          # 4. 网页收录状态（首页 + 本周 Top 9 流量页，原生 URL Inspection API）
           {
             echo "https://$DOMAIN/"
             jq -r --arg dom "$DOMAIN" '
@@ -205,19 +146,35 @@ jobs:
               | .[:9][]
             ' "$TMP_DIR/gsc.json" 2>/dev/null || true
           } | awk '!seen[$0]++' | head -n 10 > "$TMP_DIR/urls_to_inspect.txt"
-          if ! claude-seo run gsc_inspect.py -s "$PROPERTY" --batch "$TMP_DIR/urls_to_inspect.txt" --json > "$TMP_DIR/inspection.json"; then
-              echo "❌ GSC Inspect 拉取失败"; cat "$TMP_DIR/inspection.json"; exit 1
+          if ! python3 "$INFRA_SCRIPTS/google_weekly_fetch.py" gsc-inspect -s "$PROPERTY" \
+              --batch "$TMP_DIR/urls_to_inspect.txt" \
+              --out "$TMP_DIR/inspection.json"; then
+              echo "❌ GSC Inspect 拉取失败"; cat "$TMP_DIR/inspection.json" 2>/dev/null || true; exit 1
           fi
 
           # 5. 上周 GSC 数据（用于 Markdown 周报环比）
-          claude-seo run gsc_query.py query -p "$PROPERTY" \
+          python3 "$INFRA_SCRIPTS/google_weekly_fetch.py" gsc-query -p "$PROPERTY" \
             --start-date "$LAST_WEEK_START" --end-date "$LAST_WEEK_END" \
-            --json > "$TMP_DIR/gsc_last.json" || echo "{}" > "$TMP_DIR/gsc_last.json"
+            --out "$TMP_DIR/gsc_last.json" || echo "{}" > "$TMP_DIR/gsc_last.json"
           echo "✅ 上周 GSC 数据已拉取"
 
+          # 5b. GSC Generative AI 数据（AI Overviews / AI Mode：web + webMultimodal，失败不阻断）
+          if python3 "$INFRA_SCRIPTS/google_weekly_fetch.py" gsc-ai -p "$PROPERTY" \
+              --start-date "$THIS_WEEK_START" --end-date "$DATA_END" \
+              --prev-start-date "$LAST_WEEK_START" --prev-end-date "$LAST_WEEK_END" \
+              --overall-gsc-json "$TMP_DIR/gsc.json" \
+              --prev-overall-gsc-json "$TMP_DIR/gsc_last.json" \
+              --out "$TMP_DIR/gsc-ai.json"; then
+            echo "✅ GSC Generative AI 数据已拉取（web + webMultimodal）"
+          else
+            echo "⚠️ GSC Generative AI 数据拉取失败，跳过（不阻断主流程）"
+            rm -f "$TMP_DIR/gsc-ai.json"
+          fi
+
           # 6. GA4 最近 16 天 daily_data（覆盖 T-16 → T-1，确保包含上周 T-16 → T-10 完整 7 天）
-          claude-seo run ga4_report.py --property "$GA4_PROPERTY" --days 16 \
-            --json > "$TMP_DIR/ga4_14d.json" || echo "{}" > "$TMP_DIR/ga4_14d.json"
+          python3 "$INFRA_SCRIPTS/google_weekly_fetch.py" ga4-organic \
+            --property "$GA4_PROPERTY" --days 16 \
+            --out "$TMP_DIR/ga4_14d.json" || echo "{}" > "$TMP_DIR/ga4_14d.json"
           echo "✅ GA4 16天数据已拉取"
 
           # 6b. GA4 精细化运营简报（设备/渠道/国家/AI来源/核心漏斗/互推 CTR，单次拉取同时输出 JSON + MD，失败不阻断）
@@ -238,14 +195,14 @@ jobs:
           if [ -n "$GA4_PROMO_STEPS" ]; then
             GA4_OPS_ARGS+=(--promo-steps "$GA4_PROMO_STEPS")
           fi
-          if python3 "$GITHUB_WORKSPACE/.seo-infra/scripts/ga4_ops_query.py" "${GA4_OPS_ARGS[@]}" > /dev/null; then
+          if python3 "$INFRA_SCRIPTS/ga4_ops_query.py" "${GA4_OPS_ARGS[@]}" > /dev/null; then
             echo "✅ GA4 精细化运营简报已拉取"
           else
             echo "⚠️ GA4 精细化运营简报拉取失败，跳过（不阻断主流程）"
           fi
 
           # 7. 提取辅助变量
-          PSI_SCORE=$(jq '.categories.performance.score // 0 | (. * 100) | floor' "$TMP_DIR/psi.json" 2>/dev/null || echo "0")
+          PSI_SCORE=$(jq '.performance_score // .psi.mobile.lighthouse_scores.performance // .lighthouse_scores.performance // ((.categories.performance.score // 0) * 100 | floor) // 0' "$TMP_DIR/psi.json" 2>/dev/null || echo "0")
           INDEXED_COUNT=$(jq '.summary.pass // 0' "$TMP_DIR/inspection.json" 2>/dev/null || echo "0")
           WEEK_NUM=$(date +%V)
 
@@ -257,6 +214,9 @@ jobs:
           if [ -f "$PREV_SNAPSHOT" ]; then
               SUMMARY_ARGS="$SUMMARY_ARGS --prev $PREV_SNAPSHOT"
           fi
+          if [ -f "$TMP_DIR/gsc-ai.json" ]; then
+              SUMMARY_ARGS="$SUMMARY_ARGS --gsc-ai $TMP_DIR/gsc-ai.json"
+          fi
           if [ -f "$TMP_DIR/ga4-ops.json" ]; then
               SUMMARY_ARGS="$SUMMARY_ARGS --ga4-ops-json $TMP_DIR/ga4-ops.json"
           fi
@@ -266,7 +226,7 @@ jobs:
             echo "🔵 检测到 BING_API_KEY，开始拉取 Bing 数据..."
             BING_SITE_URL="${{ inputs.bing_site_url }}"
             export BING_SITE_URL
-            python3 "$GITHUB_WORKSPACE/.seo-infra/scripts/fetch_bing.py" \
+            python3 "$INFRA_SCRIPTS/fetch_bing.py" \
               --domain "$DOMAIN" \
               --out-dir "$TMP_DIR/bing" \
               && echo "✅ Bing 数据拉取完成" \
@@ -279,7 +239,7 @@ jobs:
             echo "ℹ️  未配置 BING_API_KEY，跳过 Bing 数据拉取"
           fi
 
-          python3 "$GITHUB_WORKSPACE/.seo-infra/scripts/seo_weekly_summary.py" $SUMMARY_ARGS
+          python3 "$INFRA_SCRIPTS/seo_weekly_summary.py" $SUMMARY_ARGS
 
           # 10. 生成 Markdown 周报（语义聚类分析）
           python3 -m pip install --upgrade pip || true
@@ -288,6 +248,9 @@ jobs:
           python3 -m pip install sentence-transformers scikit-learn || echo "⚠️ 聚类依赖包安装失败"
           REPORT_NAME_MD="SEO-Weekly-Markdown-$DOMAIN-$(date +%Y%m%d).md"
           MARKDOWN_EXTRA_ARGS="--ops-log-dir $WORKSPACE"
+          if [ -f "$TMP_DIR/gsc-ai.json" ]; then
+            MARKDOWN_EXTRA_ARGS="$MARKDOWN_EXTRA_ARGS --gsc-ai $TMP_DIR/gsc-ai.json"
+          fi
           if [ -d "$TMP_DIR/bing" ]; then
             MARKDOWN_EXTRA_ARGS="$MARKDOWN_EXTRA_ARGS --bing-dir $TMP_DIR/bing"
           fi
@@ -297,7 +260,7 @@ jobs:
           if [ -f "$TMP_DIR/ga4-ops.json" ]; then
             MARKDOWN_EXTRA_ARGS="$MARKDOWN_EXTRA_ARGS --ga4-ops-json $TMP_DIR/ga4-ops.json"
           fi
-          python3 "$GITHUB_WORKSPACE/.seo-infra/scripts/generate_weekly_markdown.py" \
+          python3 "$INFRA_SCRIPTS/generate_weekly_markdown.py" \
             --gsc-this "$TMP_DIR/gsc.json" \
             --gsc-last "$TMP_DIR/gsc_last.json" \
             --ga4-14d  "$TMP_DIR/ga4_14d.json" \
@@ -332,6 +295,9 @@ jobs:
           mkdir -p "$ARCHIVE_DIR"
           
           cp "$TMP_DIR/gsc.json" "$ARCHIVE_DIR/gsc.json" || true
+          if [ -f "$TMP_DIR/gsc-ai.json" ]; then
+            cp "$TMP_DIR/gsc-ai.json" "$ARCHIVE_DIR/gsc-ai.json" || true
+          fi
           cp "$TMP_DIR/ga4.json" "$ARCHIVE_DIR/ga4.json" || true
           cp "$TMP_DIR/ga4-ops.json" "$ARCHIVE_DIR/ga4-ops.json" || true
           cp "$TMP_DIR/psi.json" "$ARCHIVE_DIR/pagespeed.json" || true

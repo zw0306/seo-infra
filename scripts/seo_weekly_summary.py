@@ -416,6 +416,85 @@ def build_bing_section(bing_dir: Path) -> str:
 # GA4 精细化运营段落 + 复盘检查点提醒（可选）
 # ──────────────────────────────────────────────
 
+def _short_url_path(url: str, max_len: int = 38) -> str:
+    short = "/" + "/".join(url.split("/")[3:]) if "://" in url else url
+    short = short.replace("`", "")
+    if len(short) > max_len:
+        short = short[: max_len - 1] + "…"
+    return short or "/"
+
+
+def build_gsc_ai_section(data: dict) -> str:
+    """将 google_weekly_fetch.py gsc-ai 输出的 gsc-ai.json 浓缩为 Telegram 摘要段落。"""
+    if not isinstance(data, dict) or data.get("error"):
+        return ""
+    web = data.get("web")
+    mm = data.get("web_multimodal")
+    if not isinstance(web, dict) and not isinstance(mm, dict):
+        return ""
+
+    lines = [
+        "─────────────────────",
+        "🤖 *Google AI 搜索（AI Overviews / AI Mode）*",
+        "_（已含在 GSC 总盘内，不重复累加）_",
+    ]
+
+    if isinstance(web, dict):
+        w_clicks = int(web.get("clicks", 0) or 0)
+        w_impr = int(web.get("impressions", 0) or 0)
+        w_ctr = float(web.get("ctr", 0) or 0)
+        w_delta = web.get("clicks_delta_pct")
+        w_share_c = web.get("share_of_overall_clicks_pct")
+        w_share_i = web.get("share_of_overall_impressions_pct")
+
+        c_meta = []
+        if w_delta is not None:
+            c_meta.append(f"{float(w_delta):+.1f}%")
+        if w_share_c is not None:
+            c_meta.append(f"占总盘 {float(w_share_c):.1f}%")
+        c_meta_str = f"（{'，'.join(c_meta)}）" if c_meta else ""
+        i_share_str = f"（占 {float(w_share_i):.1f}%）" if w_share_i is not None else ""
+        lines.append(
+            f"• Web AI：{fmt_num(w_clicks)} 点击{c_meta_str}｜{fmt_num(w_impr)} 曝光{i_share_str}｜CTR {w_ctr:.1f}%"
+        )
+
+    if isinstance(mm, dict):
+        m_clicks = int(mm.get("clicks", 0) or 0)
+        m_impr = int(mm.get("impressions", 0) or 0)
+        m_ctr = float(mm.get("ctr", 0) or 0)
+        m_delta = mm.get("clicks_delta_pct")
+        m_delta_str = f"（{float(m_delta):+.1f}%）" if m_delta is not None else ""
+        if m_clicks > 0 or m_impr > 0:
+            lines.append(
+                f"• 多模态 AI (webMultimodal)：{fmt_num(m_clicks)} 点击{m_delta_str}｜{fmt_num(m_impr)} 曝光｜CTR {m_ctr:.1f}%"
+            )
+        else:
+            lines.append("• 多模态 AI (webMultimodal)：0 点击｜0 曝光")
+
+    if isinstance(web, dict):
+        top_pages = [p for p in (web.get("top_pages") or []) if isinstance(p, dict) and p.get("page")][:3]
+        if top_pages:
+            parts = [
+                f"`{_short_url_path(str(p['page']), 32)}` ({fmt_num(p.get('clicks', 0))})"
+                for p in top_pages
+            ]
+            lines.append("• Top AI 页：" + " · ".join(parts))
+
+    if isinstance(mm, dict):
+        mm_pages = [
+            p for p in (mm.get("top_pages") or [])
+            if isinstance(p, dict) and p.get("page") and (p.get("clicks", 0) or 0) > 0
+        ][:2]
+        if mm_pages:
+            parts = [
+                f"`{_short_url_path(str(p['page']), 32)}` ({fmt_num(p.get('clicks', 0))})"
+                for p in mm_pages
+            ]
+            lines.append("• Top 多模态页：" + " · ".join(parts))
+
+    return "\n".join(lines)
+
+
 def build_ga4_ops_section(data: dict) -> str:
     """将 ga4_ops_query.py --report daily-brief --format json 浓缩为 3~5 行 Telegram 安全摘要。"""
     if not isinstance(data, dict):
@@ -523,6 +602,7 @@ def main():
     parser.add_argument("--out", default="telegram.txt", help="输出 Telegram 消息文件路径")
     parser.add_argument("--snapshot", default="snapshot.json", help="本周快照输出路径")
     parser.add_argument("--bing-dir", default=None, help="Bing 数据目录（可选），由 fetch_bing.py 生成")
+    parser.add_argument("--gsc-ai", default=None, help="GSC Generative AI JSON（可选），由 google_weekly_fetch.py gsc-ai 生成")
     parser.add_argument("--ga4-ops-json", default=None, help="GA4 精细化运营简报 JSON（可选），由 ga4_ops_query.py 生成")
     parser.add_argument("--ops-log-dir", default=None, help="仓库根目录路径（可选），扫描统一复盘台账中的到期检查点")
     args = parser.parse_args()
@@ -554,6 +634,18 @@ def main():
         indexed_count=args.indexed,
         week_num=args.week,
     )
+
+    # 追加 GSC Generative AI 段落（可选）
+    if args.gsc_ai and Path(args.gsc_ai).exists():
+        try:
+            with open(args.gsc_ai, encoding="utf-8") as f:
+                gsc_ai_data = json.load(f)
+            ai_section = build_gsc_ai_section(gsc_ai_data)
+            if ai_section:
+                message = _append_section_before_footer(message, ai_section)
+                print("✅ 已追加 GSC Generative AI 段落")
+        except Exception as e:
+            print(f"⚠️ GSC Generative AI 段落解析失败（已跳过）: {e}")
 
     # 追加 Bing 段落（可选）
     if args.bing_dir:

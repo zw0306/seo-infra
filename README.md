@@ -10,19 +10,20 @@ SEO 报表基础设施仓库，集中管理所有项目通用的 SEO 周报自�
   seo-monitor-core.yml      # SEO 异常健康监控与告警（Reusable Workflow）
 scripts/
   check_google_status.py      # Google Search Status Dashboard 算法窗口精准判别（区分 Preannounced / Rolling out / Stabilizing / Clear）
+  google_weekly_fetch.py      # 原生纯 REST Google API 采集器（GSC overall + generativeAi[web/webMultimodal] / URL Inspection / GA4 / PSI，零上游 CLI 依赖）
   ga4_ops_query.py            # GA4 Data API REST 只读多维查询（设备/渠道/国家/AI来源/核心漏斗/互推CTR/A/B实验）
   ops_anomalies.py            # 零 Token 成本规则异常标红（流量/互动/端差/漏斗断层/低互推CTR/收入/逾期复盘）
   ops_log_reminders.py        # 统一复盘台账扫描器（自动识别 reports/ops-log.md 中的 ⏳ 待复盘/待跟进 检查点）
-  portfolio_dashboard.py      # 极简跨站总览页生成器（离线单页 HTML / JSON / Markdown）
+  portfolio_dashboard.py      # 极简跨站总览页生成器（离线单页 HTML / JSON / Markdown，含 GSC AI 占比与多模态拆分）
   seo_gate.py                 # 上线前 6 项 SEO 红绿灯门禁（零依赖，含 AI 摘要资格/X-Robots-Tag/robots.txt/CSR 空壳/JSON-LD 校验）
   seo_health_monitor.py       # HTTP / GSC 抓取收录 / Sitemap / GSC+GA4 流量异动监控
-  seo_weekly_summary.py       # Telegram 极简摘要生成
+  seo_weekly_summary.py       # Telegram 极简摘要生成（含 GSC Generative AI web + webMultimodal 摘要）
   site_registry.py            # 站群注册表读取与只读一致性巡检（复用 ~/.config/site-ops/sites.json）
-  generate_weekly_markdown.py # 语义聚类深度周报生成（支持 CTR 异常词分析 + 趋势 Section）
-  patch_report_escaping.py    # claude-seo 热修复补丁
+  generate_weekly_markdown.py # 语义聚类深度周报生成（支持 CTR 异常词、GSC Generative AI 与 GA4 精细化运营章节）
   fetch_bing.py               # Bing Webmaster Tools 数据拉取
   report_bing.py              # Bing SEO 月报生成（含 GSC 双引擎对比）
 tests/
+  test_google_weekly_fetch.py # 原生 Google REST 采集器与 GSC Generative AI 报表集成单元测试
   test_seo_gate.py            # 上线前 SEO 红绿灯门禁单元测试
   test_seo_health_monitor.py  # 监控脚本单元测试
   test_site_registry.py       # 站群注册表与一致性巡检单元测试

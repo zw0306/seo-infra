@@ -292,6 +292,125 @@ def analyze_topic_clusters(query_rows: list) -> tuple:
     return result, semantic_ok
 
 
+def _ai_short_path(url: str) -> str:
+    if "://" in url:
+        short = "/" + "/".join(url.split("/")[3:])
+    else:
+        short = url
+    return short.replace("`", "") or "/"
+
+
+def _fmt_delta_opt(val) -> str:
+    if val is None:
+        return "—"
+    v = float(val)
+    sign = "+" if v > 0 else ""
+    return f"{sign}{v:.1f}%"
+
+
+def render_gsc_ai_markdown(data: dict, section_num: str) -> str:
+    """将 google_weekly_fetch.py gsc-ai 输出渲染为 Markdown 周报章节（含 web 与 webMultimodal）。"""
+    if not isinstance(data, dict) or data.get("error"):
+        return ""
+    web = data.get("web")
+    mm = data.get("web_multimodal")
+    if not isinstance(web, dict) and not isinstance(mm, dict):
+        return ""
+
+    dr = data.get("date_range") or {}
+    win_str = f"{dr.get('start', '')} → {dr.get('end', '')}" if dr.get("start") else ""
+
+    lines = [
+        f"## {section_num}. 🤖 Google AI 搜索表现（AI Overviews / AI Mode）",
+        "",
+        "> **口径说明**：来自 GSC 原生 API (`scope=\"generativeAi\"`)，**数据已包含在上方 GSC overall 总盘内，切勿重复累加**；"
+        "与下方 GA4「AI 助手来源」（ChatGPT / Perplexity / Claude 等外部引荐）互为补充。"
+        "GSC AI 接口按官方限制不提供 `query` 维度与平均排名。",
+        "",
+    ]
+    if win_str:
+        lines += [f"- **统计周期**：{win_str}", ""]
+
+    lines += [
+        "### 总览对比（Web AI vs 多模态 AI）",
+        "",
+        "| 搜索类型 | 本周点击 | 上周点击 | 点击环比 | 本周曝光 | 曝光环比 | CTR | 占 GSC 总盘（点击 / 曝光） |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    if isinstance(web, dict):
+        sc = web.get("share_of_overall_clicks_pct")
+        si = web.get("share_of_overall_impressions_pct")
+        share_str = (
+            f"{float(sc):.1f}% / {float(si):.1f}%"
+            if (sc is not None and si is not None)
+            else (f"{float(sc):.1f}% / —" if sc is not None else "—")
+        )
+        lines.append(
+            f"| Web AI (`type=web`) | {int(web.get('clicks', 0)):,} | {int(web.get('prev_clicks', 0)):,} | "
+            f"{_fmt_delta_opt(web.get('clicks_delta_pct'))} | {int(web.get('impressions', 0)):,} | "
+            f"{_fmt_delta_opt(web.get('impressions_delta_pct'))} | {float(web.get('ctr', 0)):.2f}% | {share_str} |"
+        )
+    if isinstance(mm, dict):
+        lines.append(
+            f"| 多模态 AI (`type=webMultimodal`) | {int(mm.get('clicks', 0)):,} | {int(mm.get('prev_clicks', 0)):,} | "
+            f"{_fmt_delta_opt(mm.get('clicks_delta_pct'))} | {int(mm.get('impressions', 0)):,} | "
+            f"{_fmt_delta_opt(mm.get('impressions_delta_pct'))} | {float(mm.get('ctr', 0)):.2f}% | 独立口径 |"
+        )
+    lines.append("")
+
+    if isinstance(web, dict):
+        devices = [d for d in (web.get("by_device") or []) if isinstance(d, dict)]
+        if devices:
+            lines += [
+                "### Web AI 设备分布",
+                "",
+                "| 设备 | 点击 | 曝光 | CTR |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+            for d in devices:
+                lines.append(
+                    f"| {d.get('device', 'UNKNOWN')} | {int(d.get('clicks', 0)):,} | "
+                    f"{int(d.get('impressions', 0)):,} | {float(d.get('ctr', 0)):.2f}% |"
+                )
+            lines.append("")
+
+        top_pages = [p for p in (web.get("top_pages") or []) if isinstance(p, dict) and p.get("page")][:10]
+        if top_pages:
+            lines += [
+                "### Web AI Top 10 落地页",
+                "",
+                "| 页面 | 本周点击 | 上周点击 | 变化 | 曝光 | CTR |",
+                "| --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+            for p in top_pages:
+                diff = int(p.get("clicks_diff", 0) or 0)
+                diff_str = f"+{diff:,}" if diff > 0 else (f"{diff:,}" if diff < 0 else "0")
+                lines.append(
+                    f"| `{_ai_short_path(str(p['page']))}` | {int(p.get('clicks', 0)):,} | "
+                    f"{int(p.get('prev_clicks', 0)):,} | {diff_str} | "
+                    f"{int(p.get('impressions', 0)):,} | {float(p.get('ctr', 0)):.2f}% |"
+                )
+            lines.append("")
+
+    if isinstance(mm, dict):
+        mm_pages = [p for p in (mm.get("top_pages") or []) if isinstance(p, dict) and p.get("page")][:5]
+        if mm_pages:
+            lines += [
+                "### 多模态 AI (`webMultimodal`) Top 5 落地页",
+                "",
+                "| 页面 | 点击 | 曝光 | CTR |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+            for p in mm_pages:
+                lines.append(
+                    f"| `{_ai_short_path(str(p['page']))}` | {int(p.get('clicks', 0)):,} | "
+                    f"{int(p.get('impressions', 0)):,} | {float(p.get('ctr', 0)):.2f}% |"
+                )
+            lines.append("")
+
+    return "\n".join(lines)
+
+
 # ──────────────────────────────────────────────
 # 报告生成
 # ──────────────────────────────────────────────
@@ -671,6 +790,19 @@ def generate_report(args) -> str:
     # 动态计算后续章节号
     next_sec = 9 + (1 if trends_angles else 0) + (1 if (bing_dir and (Path(bing_dir) / "queries.json").exists()) else 0)
 
+    # 附加章节：GSC Generative AI 搜索表现（AI Overviews / AI Mode，含 web 与 webMultimodal）
+    gsc_ai_path = getattr(args, "gsc_ai", None)
+    if gsc_ai_path and Path(gsc_ai_path).exists():
+        try:
+            gsc_ai_data = json.loads(Path(gsc_ai_path).read_text(encoding="utf-8"))
+            ai_md = render_gsc_ai_markdown(gsc_ai_data, section_num=str(next_sec))
+            if ai_md:
+                lines.append(ai_md)
+                next_sec += 1
+        except Exception as e:
+            lines.append(f"> ⚠️ GSC Generative AI 段落加载失败: {e}")
+            lines.append("")
+
     # 先扫描台账与加载 GA4 Ops JSON（用于规则异常标红 + 到期提醒）
     ga4_ops_json_path = getattr(args, "ga4_ops_json", None)
     ga4_ops_data = None
@@ -757,6 +889,7 @@ def main():
     parser.add_argument("--domain",   required=True, help="站点域名")
     parser.add_argument("--out",      required=True, help="输出 Markdown 文件路径")
     parser.add_argument("--bing-dir", default=None,  help="Bing 数据目录（可选），由 fetch_bing.py 生成")
+    parser.add_argument("--gsc-ai",   default=None,  help="GSC Generative AI JSON 路径（可选），由 google_weekly_fetch.py gsc-ai 生成")
     parser.add_argument("--ga4-ops-md", default=None, help="GA4 精细化运营 Markdown 片段路径（可选），由 ga4_ops_query.py 生成")
     parser.add_argument("--ga4-ops-json", default=None, help="GA4 精细化运营 JSON 路径（可选），用于生成规则异常标红")
     parser.add_argument("--ops-log-dir", default=None, help="仓库根目录路径（可选），扫描统一复盘台账中的到期检查点")
