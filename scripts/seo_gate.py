@@ -19,7 +19,7 @@ Evaluates 6 deterministic SEO risk gates:
   3. template_overlap      — Pairwise 5-gram containment across sitemap pages (catches template farms/duplication)
   4. intent_cannibalization— Cross-type twin pages competing for the same head topic (e.g. /mode/ vs /modes/mode/)
   5. index_hygiene         — Sitemap vs HTTP 200/redirect/robots.txt/noindex/X-Robots-Tag/nosnippet/JSON-LD/canonical/<main>/img-alt/duplicate-title/orphan checks
-  6. onpage_tdh_intent     — Multi-H1, TDH length & primary keyword placement, keyword density guard, synonym sub-intent hints
+  6. onpage_tdh_intent     — Multi-H1, TDH length & primary keyword placement, keyword density reference (AITDK count/words), synonym sub-intent hints
 
 Execution modes:
   - Default (--strict):    exit 1 if any RED finding exists
@@ -45,7 +45,7 @@ import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatch
 from html.parser import HTMLParser
@@ -79,9 +79,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "desc_min_chars": 100,
     "desc_max_chars": 160,
     "desc_max_chars_hard": 165,
-    "keyword_density_warn": 2.5,
-    "keyword_density_red": 3.5,
+    "keyword_density_warn": 3.5,
+    "keyword_density_red": 5.0,
     "keyword_min_occurrences": 1,
+    "strict_keyword_density": False,
     "strict_synonyms": False,
     "check_img_alt": True,
     "allow_nosnippet_paths": [],
@@ -94,6 +95,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 LEGAL_PATH_PATTERNS = (
     "/privacy*",
     "/terms*",
+    "/refund*",
+    "/disclaimer*",
     "/copyright*",
     "/contact*",
     "/about*",
@@ -102,6 +105,42 @@ LEGAL_PATH_PATTERNS = (
     "/dmca*",
     "/404*",
     "/account*",
+)
+
+KNOWN_LOCALE_PREFIXES = frozenset(
+    {
+        "ar", "cs", "da", "de", "el", "en", "es", "fi", "fil", "fr", "he", "hi",
+        "id", "it", "ja", "ko", "ms", "nb", "nl", "no", "pl", "pt", "pt-br",
+        "pt-pt", "ro", "ru", "sv", "th", "tl", "tr", "uk", "vi", "zh", "zh-cn",
+        "zh-hans", "zh-hant", "zh-tw",
+    }
+)
+
+# Pure English grammar function words for diagnostic --ngram-report only.
+# Deliberately excludes domain/intent words (e.g. free, tool, game, video, online, guide, make).
+ENGLISH_GRAMMAR_STOPWORDS = frozenset(
+    {
+        "a", "about", "above", "after", "again", "against", "all", "am", "an", "and",
+        "any", "are", "aren't", "as", "at", "be", "because", "been", "before", "being",
+        "below", "between", "both", "but", "by", "can", "can't", "cannot", "could",
+        "couldn't", "did", "didn't", "do", "does", "doesn't", "doing", "don't", "down",
+        "during", "each", "few", "for", "from", "further", "had", "hadn't", "has",
+        "hasn't", "have", "haven't", "having", "he", "he'd", "he'll", "he's", "her",
+        "here", "here's", "hers", "herself", "him", "himself", "his", "how", "how's",
+        "i", "i'd", "i'll", "i'm", "i've", "if", "in", "into", "is", "isn't", "it",
+        "it's", "its", "itself", "just", "let's", "me", "more", "most", "mustn't",
+        "my", "myself", "no", "nor", "not", "now", "of", "off", "on", "once", "only",
+        "or", "other", "ought", "our", "ours", "ourselves", "out", "over", "own",
+        "same", "shan't", "she", "she'd", "she'll", "she's", "should", "shouldn't",
+        "so", "some", "such", "than", "that", "that's", "the", "their", "theirs",
+        "them", "themselves", "then", "there", "there's", "these", "they", "they'd",
+        "they'll", "they're", "they've", "this", "those", "through", "to", "too",
+        "under", "until", "up", "very", "was", "wasn't", "we", "we'd", "we'll",
+        "we're", "we've", "were", "weren't", "what", "what's", "when", "when's",
+        "where", "where's", "which", "while", "who", "who's", "whom", "why", "why's",
+        "will", "with", "won't", "would", "wouldn't", "you", "you'd", "you'll",
+        "you're", "you've", "your", "yours", "yourself", "yourselves",
+    }
 )
 
 PSEUDO_ACADEMIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -194,6 +233,14 @@ class StaticPageParser(HTMLParser):
     SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
     VOID_TAGS = frozenset(
         {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    )
+    BLOCK_BREAK_TAGS = frozenset(
+        {
+            "address", "article", "aside", "blockquote", "br", "button", "dd", "details",
+            "div", "dl", "dt", "figcaption", "figure", "footer", "h1", "h2", "h3", "h4",
+            "h5", "h6", "header", "hr", "label", "li", "main", "nav", "ol", "option", "p",
+            "pre", "section", "summary", "table", "td", "th", "tr", "ul",
+        }
     )
 
     def __init__(self) -> None:
@@ -362,6 +409,16 @@ class StaticPageParser(HTMLParser):
                 self.headings.append(heading_text)
             self._in_heading = False
             self._cur_heading_chunks = []
+
+        if self._skip_depth == 0 and tag in self.BLOCK_BREAK_TAGS:
+            if self._main_depth > 0 and self._nav_tag_depth == 0:
+                self.main_text_chunks.append(" ")
+            if self._in_body and self._nav_depth == 0:
+                self.body_text_chunks.append(" ")
+            if self._article_depth > 0 and self._nav_tag_depth == 0:
+                self.article_text_chunks.append(" ")
+            if self._details_depth > 0:
+                self.details_text_chunks.append(" ")
 
     def handle_data(self, data: str) -> None:
         if self._in_jsonld:
@@ -681,6 +738,110 @@ def build_five_grams(words: list[str]) -> set[tuple[str, ...]]:
     return {tuple(words[i : i + 5]) for i in range(len(words) - 4)}
 
 
+def _strip_locale_prefix(path: str) -> str:
+    parts = [p for p in path.strip("/").split("/") if p]
+    if len(parts) >= 2 and parts[0].lower() in KNOWN_LOCALE_PREFIXES:
+        stripped = "/" + "/".join(parts[1:])
+        return stripped + ("/" if path.endswith("/") else "")
+    return path
+
+
+def compute_page_ngrams(text_lower: str, top_n: int = 10) -> dict[str, Any]:
+    """Compute top 1/2/3-grams from consecutive visible words (diagnostic only)."""
+    words = tokenize_words(text_lower)
+    total_words = len(words)
+    if total_words == 0:
+        return {"total_words": 0, "unigrams": [], "bigrams": [], "trigrams": []}
+
+    limit = max(1, top_n)
+
+    def _is_content(tok: str) -> bool:
+        return len(tok) >= 2 and not tok.isdigit() and tok not in ENGLISH_GRAMMAR_STOPWORDS
+
+    def _rank(counts: Counter[str], n: int) -> list[dict[str, Any]]:
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+        return [
+            {
+                "term": term,
+                "count": cnt,
+                "density_pct": round((cnt / total_words) * 100.0, 2),
+                "freq_pct": round((cnt / total_words) * 100.0, 2),
+                "token_share_pct": round((cnt * n / total_words) * 100.0, 2),
+            }
+            for term, cnt in ranked
+        ]
+
+    uni: Counter[str] = Counter(w for w in words if _is_content(w))
+    bi: Counter[str] = Counter()
+    tri: Counter[str] = Counter()
+
+    for i in range(total_words - 1):
+        a, b = words[i], words[i + 1]
+        if _is_content(a) and _is_content(b):
+            bi[f"{a} {b}"] += 1
+
+    for i in range(total_words - 2):
+        a, b, c = words[i], words[i + 1], words[i + 2]
+        if _is_content(a) and _is_content(c) and not b.isdigit():
+            tri[f"{a} {b} {c}"] += 1
+
+    return {
+        "total_words": total_words,
+        "unigrams": _rank(uni, 1),
+        "bigrams": _rank(bi, 2),
+        "trigrams": _rank(tri, 3),
+    }
+
+
+def build_ngram_report(
+    records: list[PageRecord],
+    cfg: dict[str, Any],
+    explicit_paths: list[str] | None = None,
+    top_n: int = 10,
+    max_pages: int = 10,
+) -> list[dict[str, Any]]:
+    """Build diagnostic 1/2/3-gram focus tables for key pages without affecting gate verdicts."""
+    exact_kw, _glob_kw = _parse_page_keywords(cfg)
+    primary_kw_paths = {
+        path for path, spec in exact_kw.items() if str(spec.get("primary") or "").strip()
+    }
+
+    if explicit_paths:
+        wanted = {normalize_path(p) for p in explicit_paths}
+        selected = [r for r in records if r.exists and r.path in wanted]
+    else:
+        candidates = [r for r in records if r.exists and not r.noindex and r.page_type != "legal"]
+        prioritized = [
+            r for r in candidates if r.path == "/" or r.path in primary_kw_paths or r.page_type == "tool"
+        ]
+        pool = prioritized if prioritized else candidates
+        pool.sort(
+            key=lambda r: (
+                0 if r.path == "/" else (1 if r.path in primary_kw_paths else (2 if r.page_type == "tool" else 3)),
+                r.path,
+            )
+        )
+        selected = pool[: max(1, max_pages)]
+
+    report: list[dict[str, Any]] = []
+    for r in selected:
+        spec = exact_kw.get(r.path) or {}
+        primary = str(spec.get("primary") or "").strip() or None
+        stats = compute_page_ngrams(r.main_text_lower, top_n=top_n)
+        report.append(
+            {
+                "path": r.path,
+                "page_type": r.page_type,
+                "primary_keyword": primary,
+                **stats,
+            }
+        )
+    return report
+
+
+_GLOB_META_RE = re.compile(r"[*?\[\]]")
+
+
 def matches_any_pattern(path: str, patterns: list[str] | tuple[str, ...]) -> bool:
     for pat in patterns:
         if fnmatch(path, pat) or fnmatch(path.rstrip("/") or "/", pat.rstrip("/") or "/"):
@@ -688,12 +849,85 @@ def matches_any_pattern(path: str, patterns: list[str] | tuple[str, ...]) -> boo
     return False
 
 
+def _parse_page_keywords(
+    cfg: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
+    """Split cfg['page_keywords'] into (exact_map, glob_rules).
+
+    Exact paths are normalized with normalize_path(); glob patterns (*, ?, [])
+    keep their pattern syntax so fnmatch matching works reliably.
+    """
+    raw_kw = cfg.get("page_keywords") or {}
+    if isinstance(raw_kw, dict) and "pages" in raw_kw and isinstance(raw_kw["pages"], dict):
+        raw_kw = raw_kw["pages"]
+    exact: dict[str, dict[str, Any]] = {}
+    globs: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_kw, dict):
+        for k, v in raw_kw.items():
+            if not isinstance(v, dict):
+                continue
+            key_str = str(k).strip()
+            if not key_str:
+                continue
+            if _GLOB_META_RE.search(key_str):
+                globs.append((key_str, v))
+            else:
+                exact[normalize_path(key_str)] = v
+    return exact, globs
+
+
+def _lookup_page_spec(
+    path: str,
+    exact: dict[str, dict[str, Any]],
+    globs: list[tuple[str, dict[str, Any]]],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Resolve page spec for `path`, merging matching glob defaults under exact overrides.
+
+    Returns (merged_spec_or_None, matched_from_exact).
+    Wildcard rules NEVER grant `protect_copy` (even if `protect_live_page: true` is set on a glob)
+    so newly generated pSEO pages cannot silently bypass Gate 1 word-budget bloat checks.
+    """
+    merged: dict[str, Any] = {}
+    matched_glob = False
+    for pat, rule in globs:
+        if matches_any_pattern(path, [pat]):
+            matched_glob = True
+            for rk, rv in rule.items():
+                if rk == "protect_live_page" and rv:
+                    merged["protect_tdh"] = True
+                elif rk == "protect_copy":
+                    continue
+                else:
+                    merged[rk] = rv
+    exact_rule = exact.get(path)
+    if exact_rule is not None:
+        merged.update(exact_rule)
+        return merged, True
+    if matched_glob:
+        return merged, False
+    return None, False
+
+
+def _is_tdh_protected(spec: dict[str, Any] | None) -> bool:
+    if not spec:
+        return False
+    return bool(spec.get("protect_tdh", False) or spec.get("protect_live_page", False))
+
+
+def _is_copy_protected(spec: dict[str, Any] | None, matched_exact: bool) -> bool:
+    if not spec or not matched_exact:
+        return False
+    return bool(spec.get("protect_copy", False) or spec.get("protect_live_page", False))
+
+
 def classify_page_type(rec: PageRecord, cfg: dict[str, Any]) -> str:
     if matches_any_pattern(rec.path, cfg.get("tool_paths", [])):
         return "tool"
     if matches_any_pattern(rec.path, cfg.get("content_paths", [])):
         return "content"
-    if matches_any_pattern(rec.path, LEGAL_PATH_PATTERNS):
+    if matches_any_pattern(rec.path, LEGAL_PATH_PATTERNS) or matches_any_pattern(
+        _strip_locale_prefix(rec.path), LEGAL_PATH_PATTERNS
+    ):
         return "legal"
     if rec.has_interactive_widget or any(
         t in ("VideoGame", "WebApplication", "SoftwareApplication") for t in rec.schema_types
@@ -1122,10 +1356,13 @@ def _gate_page_budget(records: list[PageRecord], cfg: dict[str, Any]) -> list[Fi
     tool_red = int(cfg["tool_words_red"])
     content_warn = int(cfg["content_words_warn"])
     content_red = int(cfg["content_words_red"])
+    exact_kw, glob_kw = _parse_page_keywords(cfg)
 
     for r in records:
         if not r.exists or r.noindex or r.page_type == "legal":
             continue
+        spec, matched_exact = _lookup_page_spec(r.path, exact_kw, glob_kw)
+        protect_copy = _is_copy_protected(spec, matched_exact)
         if r.page_type == "tool":
             if tool_min_red > 0 and r.main_words < tool_min_red:
                 findings.append(
@@ -1169,34 +1406,37 @@ def _gate_page_budget(records: list[PageRecord], cfg: dict[str, Any]) -> list[Fi
                         metric={"prose_words": r.prose_words, "hits": r.pseudo_academic_hits},
                     )
                 )
-            if r.prose_words > tool_red:
-                findings.append(
-                    Finding(
-                        gate="page_budget",
-                        severity="RED",
-                        key=f"page_budget:overlong:{r.path}",
-                        target=r.path,
-                        message=(
-                            f"Tool/game page prose is {r.prose_words} words (red threshold >{tool_red}). "
-                            "Keep playable/tool pages concise (300–800w) to preserve tool intent."
-                        ),
-                        metric={"prose_words": r.prose_words, "threshold": tool_red},
+            if not protect_copy:
+                if r.prose_words > tool_red:
+                    findings.append(
+                        Finding(
+                            gate="page_budget",
+                            severity="RED",
+                            key=f"page_budget:overlong:{r.path}",
+                            target=r.path,
+                            message=(
+                                f"Tool/game page prose is {r.prose_words} words (red threshold >{tool_red}). "
+                                "Keep NEW/unranked pages concise (300–1,000w, <1,500w); for LIVE RANKING pages "
+                                "do NOT bulk-rewrite (>20–30%) to pass this gate — baseline it or set protect_live_page: true."
+                            ),
+                            metric={"prose_words": r.prose_words, "threshold": tool_red},
+                        )
                     )
-                )
-            elif r.prose_words > tool_warn:
-                findings.append(
-                    Finding(
-                        gate="page_budget",
-                        severity="YELLOW",
-                        key=f"page_budget:overlong:{r.path}",
-                        target=r.path,
-                        message=(
-                            f"Tool/game page prose is {r.prose_words} words (warn threshold >{tool_warn}). "
-                            "Verify copy stays practical and player-focused."
-                        ),
-                        metric={"prose_words": r.prose_words, "threshold": tool_warn},
+                elif r.prose_words > tool_warn:
+                    findings.append(
+                        Finding(
+                            gate="page_budget",
+                            severity="YELLOW",
+                            key=f"page_budget:overlong:{r.path}",
+                            target=r.path,
+                            message=(
+                                f"Tool/game page prose is {r.prose_words} words (warn threshold >{tool_warn}). "
+                                "Keep NEW pages practical (<1,500w); for LIVE RANKING pages do NOT slash prose (>20–30%) "
+                                "just to clear this warning — set protect_live_page: true or baseline it."
+                            ),
+                            metric={"prose_words": r.prose_words, "threshold": tool_warn},
+                        )
                     )
-                )
         else:
             if r.main_words < content_red:
                 findings.append(
@@ -1744,14 +1984,7 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
     validates TDH placement, body keyword density (missing vs stuffing), and semantic synonyms.
     """
     findings: list[Finding] = []
-    raw_kw_map = cfg.get("page_keywords") or {}
-    if isinstance(raw_kw_map, dict) and "pages" in raw_kw_map and isinstance(raw_kw_map["pages"], dict):
-        raw_kw_map = raw_kw_map["pages"]
-    kw_map: dict[str, dict[str, Any]] = {}
-    if isinstance(raw_kw_map, dict):
-        for k, v in raw_kw_map.items():
-            if isinstance(v, dict):
-                kw_map[normalize_path(k)] = v
+    exact_kw, glob_kw = _parse_page_keywords(cfg)
 
     title_min = int(cfg.get("title_min_chars", 25))
     title_max = int(cfg.get("title_max_chars", 65))
@@ -1759,8 +1992,9 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
     desc_min = int(cfg.get("desc_min_chars", 100))
     desc_max = int(cfg.get("desc_max_chars", 160))
     desc_hard = int(cfg.get("desc_max_chars_hard", 165))
-    dens_warn = float(cfg.get("keyword_density_warn", 2.5))
-    dens_red = float(cfg.get("keyword_density_red", 3.5))
+    dens_warn = float(cfg.get("keyword_density_warn", 3.5))
+    dens_red = float(cfg.get("keyword_density_red", 5.0))
+    strict_density = bool(cfg.get("strict_keyword_density", False))
     min_occ = int(cfg.get("keyword_min_occurrences", 1))
 
     for r in records:
@@ -1780,8 +2014,8 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
                 )
             )
 
-        spec = kw_map.get(r.path)
-        protect_tdh = bool(spec.get("protect_tdh", False)) if spec else False
+        spec, _matched_exact = _lookup_page_spec(r.path, exact_kw, glob_kw)
+        protect_tdh = _is_tdh_protected(spec)
 
         if r.title and not protect_tdh:
             tlen = len(r.title)
@@ -1792,7 +2026,10 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
                         severity="RED",
                         key=f"onpage_tdh_intent:title_too_long:{r.path}",
                         target=r.path,
-                        message=f"<title> is severely overlong ({tlen} chars > {title_hard}): '{r.title[:70]}...'.",
+                        message=(
+                            f"<title> is severely overlong ({tlen} chars > {title_hard}): '{r.title[:70]}...'. "
+                            "For live ranking pages, verify GSC top clicking queries before editing or set protect_live_page: true."
+                        ),
                         metric={"title_len": tlen},
                     )
                 )
@@ -1803,7 +2040,10 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
                         severity="YELLOW",
                         key=f"onpage_tdh_intent:title_truncate:{r.path}",
                         target=r.path,
-                        message=f"<title> is {tlen} chars (> {title_max} SERP truncation risk): '{r.title}'.",
+                        message=(
+                            f"<title> is {tlen} chars (> {title_max} SERP truncation risk): '{r.title}'. "
+                            "If already ranking in GSC, protect TDH rather than rewriting blindly."
+                        ),
                         metric={"title_len": tlen},
                     )
                 )
@@ -1828,7 +2068,10 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
                         severity="YELLOW",
                         key=f"onpage_tdh_intent:desc_truncate:{r.path}",
                         target=r.path,
-                        message=f"Meta description is {dlen} chars (> {desc_hard} SERP truncation risk).",
+                        message=(
+                            f"Meta description is {dlen} chars (> {desc_hard} SERP truncation risk). "
+                            "If already ranking in GSC, verify clicking terms before trimming or set protect_live_page: true."
+                        ),
                         metric={"desc_len": dlen},
                     )
                 )
@@ -1839,7 +2082,10 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
                         severity="YELLOW",
                         key=f"onpage_tdh_intent:desc_truncate:{r.path}",
                         target=r.path,
-                        message=f"Meta description is {dlen} chars (> {desc_max} ideal cap).",
+                        message=(
+                            f"Meta description is {dlen} chars (> {desc_max} ideal cap). "
+                            "If already ranking in GSC, skip trimming unless CTR is lagging."
+                        ),
                         metric={"desc_len": dlen},
                     )
                 )
@@ -1909,7 +2155,8 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
 
             occ = _count_phrase_occurrences(r.main_text_lower, pk_low)
             pk_word_len = max(len(pk_low.split()), 1)
-            density = (occ * pk_word_len / max(r.main_words, 1)) * 100.0
+            density = (occ / max(r.main_words, 1)) * 100.0
+            token_share = (occ * pk_word_len / max(r.main_words, 1)) * 100.0
             if occ < min_occ:
                 findings.append(
                     Finding(
@@ -1921,10 +2168,15 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
                             f"Topic drift risk: primary keyword '{primary}' appears {occ} times in <main> "
                             f"(min required: {min_occ})."
                         ),
-                        metric={"primary": primary, "occurrences": occ, "density_pct": round(density, 2)},
+                        metric={
+                            "primary": primary,
+                            "occurrences": occ,
+                            "density_pct": round(density, 2),
+                            "token_share_pct": round(token_share, 2),
+                        },
                     )
                 )
-            elif density > dens_red:
+            elif strict_density and density > dens_red:
                 findings.append(
                     Finding(
                         gate="onpage_tdh_intent",
@@ -1932,10 +2184,16 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
                         key=f"onpage_tdh_intent:pk_stuffing:{r.path}",
                         target=r.path,
                         message=(
-                            f"Keyword stuffing risk: '{primary}' density is {density:.1f}% "
-                            f"({occ}x across {r.main_words}w, red threshold >{dens_red:.1f}%)."
+                            f"Keyword stuffing risk: '{primary}' frequency is {density:.2f}% "
+                            f"({occ}x across {r.main_words}w, token share {token_share:.1f}%; "
+                            f"strict red threshold >{dens_red:.1f}%)."
                         ),
-                        metric={"primary": primary, "occurrences": occ, "density_pct": round(density, 2)},
+                        metric={
+                            "primary": primary,
+                            "occurrences": occ,
+                            "density_pct": round(density, 2),
+                            "token_share_pct": round(token_share, 2),
+                        },
                     )
                 )
             elif density > dens_warn:
@@ -1946,10 +2204,17 @@ def _gate_onpage_tdh_intent(records: list[PageRecord], cfg: dict[str, Any]) -> l
                         key=f"onpage_tdh_intent:pk_density_high:{r.path}",
                         target=r.path,
                         message=(
-                            f"Primary keyword '{primary}' density is elevated at {density:.1f}% "
-                            f"({occ}x across {r.main_words}w, warn threshold >{dens_warn:.1f}%)."
+                            f"Primary keyword '{primary}' frequency is {density:.2f}% "
+                            f"({occ}x across {r.main_words}w, token share {token_share:.1f}%; "
+                            f"reference threshold >{dens_warn:.1f}%). "
+                            "Reference only — verify prose reads naturally without mechanical stuffing."
                         ),
-                        metric={"primary": primary, "occurrences": occ, "density_pct": round(density, 2)},
+                        metric={
+                            "primary": primary,
+                            "occurrences": occ,
+                            "density_pct": round(density, 2),
+                            "token_share_pct": round(token_share, 2),
+                        },
                     )
                 )
 
@@ -2034,6 +2299,7 @@ def format_markdown(
     findings: list[Finding],
     fixed_keys: list[str],
     mode: str,
+    ngram_report: list[dict[str, Any]] | None = None,
 ) -> str:
     gate_labels = {
         "page_budget": "1. Page Type & Word Budget",
@@ -2093,6 +2359,33 @@ def format_markdown(
 
     if not active_red and not active_yellow:
         lines.extend(["", "🟢 **All 6 SEO pre-release gates passed with zero active warnings.**"])
+
+    if ngram_report:
+        lines.extend(["", "## N-Gram Focus Report (Diagnostic, INFO)"])
+        for entry in ngram_report:
+            pk = f" | primary: `{entry['primary_keyword']}`" if entry.get("primary_keyword") else ""
+            lines.extend(
+                [
+                    "",
+                    f"### `{entry['path']}` ({entry['page_type']}, {entry['total_words']}w{pk})",
+                    "",
+                    "| # | 1-Gram (count · density) | 2-Gram (count · density) | 3-Gram (count · density) |",
+                    "|---:|---|---|---|",
+                ]
+            )
+            unis = entry.get("unigrams", [])
+            bis = entry.get("bigrams", [])
+            tris = entry.get("trigrams", [])
+            rows = max(len(unis), len(bis), len(tris), 1)
+
+            def _fmt(items: list[dict[str, Any]], idx: int) -> str:
+                if idx >= len(items):
+                    return "—"
+                it = items[idx]
+                return f"`{it['term']}` ({it['count']}x · {it['density_pct']:.2f}%)"
+
+            for i in range(rows):
+                lines.append(f"| {i + 1} | {_fmt(unis, i)} | {_fmt(bis, i)} | {_fmt(tris, i)} |")
 
     return "\n".join(lines) + "\n"
 
@@ -2325,7 +2618,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--serve-timeout", type=float, default=30.0, help="Startup timeout in seconds for temporary local server")
     ap.add_argument("--sitemap", type=str, default=None, help="Optional explicit sitemap file path (--dist) or path/URL (--base-url)")
     ap.add_argument("--config", type=Path, default=None, help="Optional JSON config overriding thresholds/tool_paths")
-    ap.add_argument("--keywords", type=Path, default=None, help="Optional JSON map of path -> {primary, synonyms, protect_tdh} for Gate 6 TDH/intent checks")
+    ap.add_argument("--keywords", type=Path, default=None, help="Optional JSON map of path/glob -> {primary, synonyms, protect_tdh, protect_copy, protect_live_page} for Gate 1/6 checks")
     ap.add_argument("--tool-path", action="append", default=[], help="Explicit glob/path treated as interactive tool page")
     ap.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout in seconds (--base-url mode)")
     ap.add_argument("--concurrency", type=int, default=6, help="Max concurrent HTTP fetches (--base-url mode, 1-16)")
@@ -2335,6 +2628,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline", type=Path, default=None, help="Ratchet baseline JSON (only NEW RED findings exit 1)")
     ap.add_argument("--no-baseline", action="store_true", help="Ignore auto-discovered seo-gate-baseline.json in --project mode")
     ap.add_argument("--write-baseline", type=Path, default=None, help="Write current finding keys to baseline JSON")
+    ap.add_argument("--ngram-report", action="store_true", help="Include diagnostic top 1/2/3-gram focus tables (INFO only; never alters gate pass/fail)")
+    ap.add_argument("--ngram-top", type=int, default=10, help="Number of top 1/2/3-grams per page when --ngram-report is set (default: 10)")
+    ap.add_argument("--ngram-path", action="append", default=[], help="Specific page path(s) to include in --ngram-report (repeatable)")
     ap.add_argument("--format", choices=("markdown", "json"), default="markdown", help="Output format")
     args = ap.parse_args(argv)
 
@@ -2462,9 +2758,14 @@ def main(argv: list[str] | None = None) -> int:
         findings, fixed_keys = apply_baseline(findings, baseline_path)
 
     active_red = [f for f in findings if f.severity == "RED" and not f.baselined]
+    ngram_report = (
+        build_ngram_report(records, cfg, explicit_paths=args.ngram_path or None, top_n=args.ngram_top)
+        if args.ngram_report
+        else None
+    )
 
     if args.format == "json":
-        output = {
+        output: dict[str, Any] = {
             "target": target_label,
             "dist": str(resolved_dist) if resolved_dist is not None else None,
             "base_url": resolved_base_url,
@@ -2477,9 +2778,11 @@ def main(argv: list[str] | None = None) -> int:
             "fixed_baseline_keys": fixed_keys,
             "findings": [asdict(f) for f in findings],
         }
+        if ngram_report is not None:
+            output["ngram_report"] = ngram_report
         print(json.dumps(output, indent=2, ensure_ascii=False))
     else:
-        print(format_markdown(target_label, records, findings, fixed_keys, mode))
+        print(format_markdown(target_label, records, findings, fixed_keys, mode, ngram_report=ngram_report))
 
     if args.warn_only:
         return 0

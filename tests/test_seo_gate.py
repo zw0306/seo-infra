@@ -457,7 +457,7 @@ class TestSeoGate(unittest.TestCase):
                 <link rel="canonical" href="https://example.com/packs/movies/" /></head>
                 <body><main><h1>Krillion Movies Pack: At the Movies Trivia</h1><canvas></canvas>
                 <p>Play Krillion movies online with cinema and film prompts. {_unique_words("cinema", 160)}</p>
-                <a href="/packs/drift/">Drift</a><a href="/packs/stuffed/">Stuffed</a></main></body></html>""",
+                <a href="/packs/drift/">Drift</a><a href="/packs/stuffed/">Stuffed</a><a href="/packs/multiword/">Multiword</a></main></body></html>""",
             )
             # Page 2: topic drift (0 body occurrences of primary) + missing synonyms + multi H1
             _write_page(
@@ -471,7 +471,7 @@ class TestSeoGate(unittest.TestCase):
                 <p>{_unique_words("unrelated", 140)}</p>
                 <a href="/packs/movies/">Movies</a></main></body></html>""",
             )
-            # Page 3: keyword stuffing (>3.5% density)
+            # Page 3: elevated density (>3.5% warn and >5.0% strict red; reference-only YELLOW by default)
             stuffed = " ".join(["rare trivia"] * 12)
             _write_page(
                 dist,
@@ -484,12 +484,26 @@ class TestSeoGate(unittest.TestCase):
                 <p>{stuffed} {_unique_words("filler", 120)}</p>
                 <a href="/packs/movies/">Movies</a></main></body></html>""",
             )
+            # Page 4: multi-word 3-gram phrase at ~3.0% AITDK occurrence freq (~9.0% token share) -> GREEN
+            multiword_body = " ".join(["roblox piano sheets"] * 11)
+            _write_page(
+                dist,
+                "packs/multiword/index.html",
+                f"""<!doctype html><html><head>
+                <title>Roblox Piano Sheets - 1,300+ Free Copy Paste Notes</title>
+                <meta name="description" content="Free Roblox piano sheets with copy and paste letter notes, easy beginner tracks, and instant online keyboard practice." />
+                <link rel="canonical" href="https://example.com/packs/multiword/" /></head>
+                <body><main><h1>Free Roblox Piano Sheets</h1><canvas></canvas>
+                <p>{multiword_body} {_unique_words("melody", 360)}</p>
+                <a href="/packs/movies/">Movies</a></main></body></html>""",
+            )
             _write_sitemap(
                 dist,
                 [
                     "https://example.com/packs/movies/",
                     "https://example.com/packs/drift/",
                     "https://example.com/packs/stuffed/",
+                    "https://example.com/packs/multiword/",
                 ],
             )
             kw_file = project / "seo-gate-keywords.json"
@@ -508,6 +522,10 @@ class TestSeoGate(unittest.TestCase):
                             "primary": "rare trivia",
                             "synonyms": ["obscure answers"],
                         },
+                        "/packs/multiword/": {
+                            "primary": "roblox piano sheets",
+                            "synonyms": ["copy and paste", "letter notes"],
+                        },
                     }
                 ),
                 encoding="utf-8",
@@ -518,14 +536,22 @@ class TestSeoGate(unittest.TestCase):
             g6 = [f for f in findings if f.gate == "onpage_tdh_intent"]
             keys = {f.key: f.severity for f in g6}
 
-            # Clean page has zero Gate 6 findings
+            # Clean page and ~3.0% multi-word phrase page (pianoblox benchmark) have zero Gate 6 findings
             self.assertFalse(any(f.target == "/packs/movies/" for f in g6))
+            self.assertFalse(any(f.target == "/packs/multiword/" for f in g6))
             # Drift page triggers multi_h1 RED, body_missing_pk RED, missing_synonyms YELLOW by default
             self.assertEqual(keys.get("onpage_tdh_intent:multi_h1:/packs/drift/"), "RED")
             self.assertEqual(keys.get("onpage_tdh_intent:body_missing_pk:/packs/drift/"), "RED")
             self.assertEqual(keys.get("onpage_tdh_intent:missing_synonyms:/packs/drift/"), "YELLOW")
-            # Stuffed page triggers pk_stuffing RED
-            self.assertEqual(keys.get("onpage_tdh_intent:pk_stuffing:/packs/stuffed/"), "RED")
+            # Elevated density page emits reference-only YELLOW by default (no RED pk_stuffing)
+            self.assertEqual(keys.get("onpage_tdh_intent:pk_density_high:/packs/stuffed/"), "YELLOW")
+            self.assertNotIn("onpage_tdh_intent:pk_stuffing:/packs/stuffed/", keys)
+
+            # Opt-in strict_keyword_density restores RED severity above 5.0%
+            strict_dens_cfg = dict(cfg, strict_keyword_density=True)
+            _, strict_dens_findings = gate.scan_site(dist, strict_dens_cfg)
+            strict_dens_keys = {f.key: f.severity for f in strict_dens_findings if f.gate == "onpage_tdh_intent"}
+            self.assertEqual(strict_dens_keys.get("onpage_tdh_intent:pk_stuffing:/packs/stuffed/"), "RED")
 
             # Opt-in strict_synonyms restores RED severity for missing synonyms
             strict_cfg = dict(cfg, strict_synonyms=True)
@@ -892,6 +918,211 @@ class TestSeoGate(unittest.TestCase):
             self.assertEqual(sev_by_key.get("index_hygiene:img_missing_alt:/thin-tool/"), "YELLOW")
             # Bad schema -> RED invalid_jsonld
             self.assertEqual(sev_by_key.get("index_hygiene:invalid_jsonld:/bad-schema/"), "RED")
+
+    def test_legal_refunds_disclaimer_and_locale_prefixed_legal_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            _write_page(
+                dist,
+                "index.html",
+                f"""<!doctype html><html><head><title>Beat Maker Home</title>
+                <link rel="canonical" href="https://legal.example/" /></head>
+                <body><main><h1>Beat Maker</h1><canvas></canvas>
+                <p>{_unique_words("home", 120)}</p>
+                <a href="/refunds/">Refunds</a>
+                <a href="/disclaimer/">Disclaimer</a>
+                <a href="/ja/privacy/">JA Privacy</a>
+                <a href="/zh-cn/terms/">ZH Terms</a>
+                <a href="/ai/privacy/">AI Guide</a></main></body></html>""",
+            )
+            # Short legal pages should classify as "legal" (no thin content RED/YELLOW)
+            for rel, slug, title in [
+                ("refunds/index.html", "/refunds/", "Refund Policy"),
+                ("disclaimer/index.html", "/disclaimer/", "Disclaimer Notice"),
+                ("ja/privacy/index.html", "/ja/privacy/", "プライバシーポリシー"),
+                ("zh-cn/terms/index.html", "/zh-cn/terms/", "服务条款"),
+            ]:
+                _write_page(
+                    dist,
+                    rel,
+                    f"""<!doctype html><html><head><title>{title}</title>
+                    <link rel="canonical" href="https://legal.example{slug}" /></head>
+                    <body><main><h1>{title}</h1><p>Short legal text with fifty words {_unique_words('leg', 45)}</p></main></body></html>""",
+                )
+            # /ai/privacy/ has non-locale prefix "ai" -> must NOT be stripped into legal
+            _write_page(
+                dist,
+                "ai/privacy/index.html",
+                f"""<!doctype html><html><head><title>AI Privacy Deep Dive</title>
+                <link rel="canonical" href="https://legal.example/ai/privacy/" /></head>
+                <body><main><h1>AI Privacy Guide</h1><p>{_unique_words("aipriv", 50)}</p></main></body></html>""",
+            )
+            _write_sitemap(
+                dist,
+                [
+                    "https://legal.example/",
+                    "https://legal.example/refunds/",
+                    "https://legal.example/disclaimer/",
+                    "https://legal.example/ja/privacy/",
+                    "https://legal.example/zh-cn/terms/",
+                    "https://legal.example/ai/privacy/",
+                ],
+            )
+            records, findings = gate.scan_site(dist, dict(gate.DEFAULT_CONFIG))
+            by_path = {r.path: r.page_type for r in records}
+            self.assertEqual(by_path["/refunds/"], "legal")
+            self.assertEqual(by_path["/disclaimer/"], "legal")
+            self.assertEqual(by_path["/ja/privacy/"], "legal")
+            self.assertEqual(by_path["/zh-cn/terms/"], "legal")
+            self.assertEqual(by_path["/ai/privacy/"], "content")
+            # /refunds/, /disclaimer/, /ja/privacy/, /zh-cn/terms/ must NOT trigger page_budget
+            budget_targets = {f.target for f in findings if f.gate == "page_budget"}
+            self.assertNotIn("/refunds/", budget_targets)
+            self.assertNotIn("/disclaimer/", budget_targets)
+            self.assertNotIn("/ja/privacy/", budget_targets)
+            self.assertNotIn("/zh-cn/terms/", budget_targets)
+            self.assertIn("/ai/privacy/", budget_targets)
+            # Single-segment localized homepage /zh/ must NOT be stripped to "/"
+            self.assertEqual(gate._strip_locale_prefix("/zh/"), "/zh/")
+
+    def test_ngram_report_preserves_domain_words_and_contiguous_phrases(self) -> None:
+        prose = (
+            "Make a head bop animation in your browser. "
+            "Make a head bop clip with our free online head bop maker from your photos. "
+            "Use the free head bop maker to export an MP4 head bop animation video. "
+            "Head bop animation edits sync every photo to the beat."
+        )
+        res = gate.compute_page_ngrams(prose.lower(), top_n=5)
+        uni_terms = [x["term"] for x in res["unigrams"]]
+        bi_terms = [x["term"] for x in res["bigrams"]]
+        tri_terms = [x["term"] for x in res["trigrams"]]
+
+        # Domain words like "free" and "head" must NOT be stripped by GENERIC_STOPWORDS
+        self.assertIn("head", uni_terms)
+        self.assertIn("bop", uni_terms)
+        self.assertIn("free", uni_terms)
+        # Pure grammar stopwords must NOT appear as top unigrams
+        self.assertNotIn("the", uni_terms)
+        self.assertNotIn("into", uni_terms)
+        # Contiguous bigrams/trigrams preserved without splicing across stopwords
+        self.assertEqual(bi_terms[0], "head bop")
+        self.assertNotIn("make head", bi_terms)
+        self.assertEqual(tri_terms[0], "head bop animation")
+        self.assertIn("make a head", tri_terms)
+
+    def test_cli_ngram_report_markdown_and_json_info_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            _write_page(
+                dist,
+                "index.html",
+                f"""<!doctype html><html><head><title>Head Bop Animation Maker Free Online</title>
+                <meta name="description" content="Make a head bop animation from 1 to 4 photos directly in your browser with free 720p MP4 export and instant Phonk beat sync." />
+                <link rel="canonical" href="https://hb.example/" /></head>
+                <body><main><h1>Head Bop Animation Maker</h1><h2>Head Bop Generator</h2><p>Upload photos now.</p><canvas></canvas>
+                <p>Make a head bop animation with our free browser head bop maker. Head bop animation clips export fast. {_unique_words('studio', 120)}</p>
+                </main></body></html>""",
+            )
+            _write_sitemap(dist, ["https://hb.example/"])
+
+            import io
+            from contextlib import redirect_stdout
+
+            buf_md = io.StringIO()
+            with redirect_stdout(buf_md):
+                rc_md = gate.main(["--dist", str(dist), "--ngram-report", "--ngram-top", "5"])
+            self.assertEqual(rc_md, 0)
+            md_out = buf_md.getvalue()
+            self.assertIn("## N-Gram Focus Report (Diagnostic, INFO)", md_out)
+            self.assertIn("`head bop`", md_out)
+            self.assertNotIn("generatorupload", md_out)
+
+            buf_json = io.StringIO()
+            with redirect_stdout(buf_json):
+                rc_json = gate.main(["--dist", str(dist), "--ngram-report", "--format", "json"])
+            self.assertEqual(rc_json, 0)
+            data = json.loads(buf_json.getvalue())
+            self.assertIn("ngram_report", data)
+            self.assertEqual(len(data["ngram_report"]), 1)
+            self.assertEqual(data["ngram_report"][0]["path"], "/")
+
+    def test_protect_live_page_exempts_overlong_and_tdh_but_keeps_real_defects_and_blocks_glob_copy_exemption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            # 1) Live ranking tool page: 2,200w prose + long title/desc + protect_live_page=True -> exempt overlong & TDH, still passes when valid
+            _write_page(
+                dist,
+                "index.html",
+                f"""<!doctype html><html><head>
+                <title>MP3 to MIDI Converter Online Free — Convert Audio to MIDI Instantly Without Uploading Anything</title>
+                <meta name="description" content="Convert MP3 to MIDI online for free with our AI-powered client-side converter. Turn any MP3, WAV, or audio file into a MIDI file directly in your browser without uploads or signup required." />
+                <link rel="canonical" href="https://live.example/" /></head>
+                <body><main><h1>Free MP3 to MIDI Converter</h1><canvas></canvas>
+                <p>Use this mp3 to midi converter in your browser. {_unique_words('liveok', 2200)}</p>
+                <a href="/broken-live/">Broken</a>
+                <a href="/sheet/new-bloated/">Bloated Sheet</a></main></body></html>""",
+            )
+            # 2) Live ranking page with REAL defects (multi-H1, pseudo-academic heading, missing primary in body) -> MUST still emit RED even with protect_live_page=True
+            _write_page(
+                dist,
+                "broken-live/index.html",
+                f"""<!doctype html><html><head>
+                <title>Very Long Live Page Title That Exceeds Eighty Five Characters Easily For Testing Purposes Only</title>
+                <link rel="canonical" href="https://live.example/broken-live/" /></head>
+                <body><main><h1>First Heading</h1><h1>Second Heading</h1>
+                <h2>Academic References</h2><canvas></canvas>
+                <p>{_unique_words('defect', 120)}</p></main></body></html>""",
+            )
+            # 3) New pSEO sheet page matching "/sheet/*" wildcard: 2,200w bloat + long title
+            # Wildcard protects TDH only — MUST NOT grant protect_copy even if protect_live_page=True is mistakenly set on glob!
+            _write_page(
+                dist,
+                "sheet/new-bloated/index.html",
+                f"""<!doctype html><html><head>
+                <title>Super Long Song Title Roblox Piano Sheet Music &amp; Song Script (Easy) Extra Suffix That Exceeds 85 Chars</title>
+                <meta name="description" content="Play this song easily on Roblox or Virtual Piano! Get the free roblox sheet music with script (100% working copy &amp; paste format) and auto-play script by Artist Name. Difficulty: Easy." />
+                <link rel="canonical" href="https://live.example/sheet/new-bloated/" /></head>
+                <body><main><h1>New Bloated Song</h1><canvas></canvas>
+                <p>{_unique_words('pseobloat', 2200)}</p></main></body></html>""",
+            )
+            _write_sitemap(
+                dist,
+                [
+                    "https://live.example/",
+                    "https://live.example/broken-live/",
+                    "https://live.example/sheet/new-bloated/",
+                ],
+            )
+            cfg = dict(gate.DEFAULT_CONFIG)
+            cfg["tool_paths"] = ["/", "/broken-live", "/sheet/*"]
+            cfg["page_keywords"] = {
+                "/": {"primary": "mp3 to midi", "protect_live_page": True},
+                "/broken-live": {"primary": "midi to roblox", "protect_live_page": True},
+                "/sheet/*": {"protect_live_page": True},
+            }
+            records, findings = gate.scan_site(dist, cfg)
+            sev_by_key = {f.key: f.severity for f in findings}
+
+            # 1) Exact protect_live_page exempts overlong + TDH length/missing-pk
+            self.assertNotIn("page_budget:overlong:/", sev_by_key)
+            self.assertNotIn("onpage_tdh_intent:title_too_long:/", sev_by_key)
+            self.assertNotIn("onpage_tdh_intent:desc_truncate:/", sev_by_key)
+
+            # 2) Real structural/topic defects are NEVER hidden by protect_live_page
+            self.assertEqual(sev_by_key.get("onpage_tdh_intent:multi_h1:/broken-live/"), "RED")
+            self.assertEqual(sev_by_key.get("onpage_tdh_intent:body_missing_pk:/broken-live/"), "RED")
+            self.assertEqual(sev_by_key.get("page_budget:academic:/broken-live/"), "RED")
+            self.assertNotIn("onpage_tdh_intent:title_too_long:/broken-live/", sev_by_key)
+
+            # 3) Wildcard "/sheet/*" locks TDH only — NEVER exempts new pSEO copy bloat
+            self.assertNotIn("onpage_tdh_intent:title_too_long:/sheet/new-bloated/", sev_by_key)
+            self.assertNotIn("onpage_tdh_intent:desc_truncate:/sheet/new-bloated/", sev_by_key)
+            self.assertEqual(sev_by_key.get("page_budget:overlong:/sheet/new-bloated/"), "RED")
+
+            # 4) Wildcard rule without primary must not break ngram report
+            ngrams = gate.build_ngram_report(records, cfg, top_n=3, max_pages=2)
+            self.assertEqual(ngrams[0]["path"], "/")
+            self.assertEqual(ngrams[0]["primary_keyword"], "mp3 to midi")
 
 
 if __name__ == "__main__":

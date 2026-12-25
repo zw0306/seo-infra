@@ -59,6 +59,13 @@ class TestGoogleAdsKeywords(unittest.TestCase):
         self.assertEqual(gak.resolve_geo_constants("ALL"), [])
         self.assertEqual(gak.resolve_lang_constant("en"), "languageConstants/1000")
         self.assertEqual(gak.resolve_lang_constant("zh-CN"), "languageConstants/1017")
+        self.assertEqual(gak.resolve_lang_constant("ar"), "languageConstants/1019")
+        self.assertEqual(gak.resolve_lang_constant("tw"), "languageConstants/1018")
+        self.assertEqual(gak.resolve_lang_constant("pt-BR"), "languageConstants/1014")
+        self.assertEqual(gak.detect_locale_from_url("https://example.com/es/unblur-image"), "es")
+        self.assertEqual(gak.detect_locale_from_url("https://example.com/ar"), "ar")
+        self.assertEqual(gak.detect_locale_from_url("https://example.com/tw/tool"), "zh-TW")
+        self.assertEqual(gak.detect_locale_from_url("https://example.com/unblur-image", fallback="en"), "en")
         self.assertIsNone(gak.resolve_lang_constant("ALL"))
         with self.assertRaises(gak.AdsKeywordError):
             gak.resolve_geo_constants("ZZZ")
@@ -272,6 +279,58 @@ class TestGoogleAdsKeywords(unittest.TestCase):
             md = gak.format_enrich_gsc_markdown(res)
             self.assertIn("GSC × Google Ads SEO Opportunity Brief", md)
             self.assertIn("brand new gap kw", md)
+
+    def test_enrich_gsc_auto_lang_groups_by_url_locale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gsc_path = root / "gsc.json"
+            gsc_path.write_text(
+                json.dumps({
+                    "property": "sc-domain:example.com",
+                    "date_range": {"start": "2026-12-09", "end": "2026-12-15"},
+                    "rows": [
+                        {"query": "unblur photo", "page": "https://example.com/unblur-image", "clicks": 10, "impressions": 200, "ctr": 5.0, "position": 8.0},
+                        {"query": "mejorar calidad imagen", "page": "https://example.com/es", "clicks": 20, "impressions": 300, "ctr": 6.7, "position": 9.5},
+                        {"query": "تحسين جودة الصور", "page": "https://example.com/ar", "clicks": 5, "impressions": 150, "ctr": 3.3, "position": 14.0},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            sess = _FakeSession([
+                # Group 1: es (highest impressions first)
+                _FakeResponse(200, {"results": [{"text": "mejorar calidad imagen", "keywordMetrics": {"avgMonthlySearches": "110000"}}]}),
+                # Group 2: en
+                _FakeResponse(200, {"results": [{"text": "unblur photo", "keywordMetrics": {"avgMonthlySearches": "49500"}}]}),
+                # Group 3: ar
+                _FakeResponse(200, {"results": [{"text": "تحسين جودة الصور", "keywordMetrics": {"avgMonthlySearches": "74000"}}]}),
+                # Ideas expansion for es, ar, en
+                _FakeResponse(200, {"results": [{"text": "mejorar fotos gratis", "keywordIdeaMetrics": {"avgMonthlySearches": "60500"}}]}),
+                _FakeResponse(200, {"results": [{"text": "توضيح الصور بالذكاء الاصطناعي", "keywordIdeaMetrics": {"avgMonthlySearches": "40500"}}]}),
+                _FakeResponse(200, {"results": [{"text": "unblur image online", "keywordIdeaMetrics": {"avgMonthlySearches": "33100"}}]}),
+            ])
+            client = gak.GoogleAdsKeywordClient(
+                customer_id="1234567890", access_token="tok", min_interval_sec=0, session=sess
+            )
+            cache = gak.KeywordCache(root / "cache.sqlite", ttl_days=30)
+            res = gak.enrich_gsc_opportunities(
+                client, gsc_path, min_pos=4.0, max_pos=20.0, min_impressions=20, top_n=10,
+                expand_top=1, geo="ALL", lang="en", auto_lang=True, cache=cache,
+            )
+            self.assertTrue(res["autoLang"])
+            self.assertEqual(res["geo"], "ALL")
+            # Verify no geoTargetConstants sent when geo=ALL and distinct languageConstants per group
+            metrics_langs = [c["json"]["language"] for c in sess.calls[:3]]
+            self.assertEqual(metrics_langs, ["languageConstants/1003", "languageConstants/1000", "languageConstants/1019"])
+            for c in sess.calls:
+                self.assertNotIn("geoTargetConstants", c["json"])
+            by_q = {r["query"]: r for r in res["opportunities"]}
+            self.assertEqual(by_q["mejorar calidad imagen"]["queryLang"], "es")
+            self.assertEqual(by_q["mejorar calidad imagen"]["avgMonthlySearches"], 110000)
+            self.assertEqual(by_q["تحسين جودة الصور"]["queryLang"], "ar")
+            self.assertEqual(len(res["contentGaps"]), 3)
+            md = gak.format_enrich_gsc_markdown(res)
+            self.assertIn("ALL/auto(", md)
+            self.assertIn("| Lang |", md)
 
     def test_config_resolution_order(self):
         with tempfile.TemporaryDirectory() as tmp:

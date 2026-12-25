@@ -114,15 +114,66 @@ LANG_PRESETS: dict[str, str] = {
     "NL": "1010",
     "KO": "1012",
     "PT": "1014",
+    "PT-BR": "1014",
+    "PT_BR": "1014",
+    "PT-PT": "1014",
+    "PT_PT": "1014",
+    "SV": "1015",
     "ZH": "1017",
     "ZH-CN": "1017",
     "ZH_CN": "1017",
     "ZH-TW": "1018",
     "ZH_TW": "1018",
-    "RU": "1031",
-    "PL": "1030",
-    "VI": "1040",
+    "TW": "1018",
+    "HK": "1018",
+    "ZH-HK": "1018",
+    "ZH_HK": "1018",
+    "AR": "1019",
+    "HI": "1023",
     "ID": "1025",
+    "PL": "1030",
+    "RU": "1031",
+    "UK": "1036",
+    "TR": "1037",
+    "VI": "1040",
+    "FIL": "1042",
+    "TL": "1042",
+    "TH": "1044",
+    "MS": "1102",
+}
+
+URL_LOCALE_TO_LANG: dict[str, str] = {
+    "en": "en",
+    "de": "de",
+    "fr": "fr",
+    "es": "es",
+    "it": "it",
+    "ja": "ja",
+    "jp": "ja",
+    "nl": "nl",
+    "ko": "ko",
+    "kr": "ko",
+    "pt": "pt",
+    "pt-br": "pt",
+    "pt-pt": "pt",
+    "sv": "sv",
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "cn": "zh-CN",
+    "zh-tw": "zh-TW",
+    "tw": "zh-TW",
+    "hk": "zh-TW",
+    "zh-hk": "zh-TW",
+    "ar": "ar",
+    "hi": "hi",
+    "id": "id",
+    "pl": "pl",
+    "ru": "ru",
+    "uk": "uk",
+    "tr": "tr",
+    "vi": "vi",
+    "th": "th",
+    "ms": "ms",
 }
 
 STOPWORDS = {
@@ -221,6 +272,22 @@ def resolve_lang_constant(lang_spec: str | None) -> str | None:
             "a numeric Google language constant ID (e.g. 1000), or 'ALL'."
         )
     return f"languageConstants/{code}"
+
+
+def detect_locale_from_url(url: str | None, fallback: str = "en") -> str:
+    """Detect target language code from a URL's first path segment (e.g. /es/..., /ar, /tw/...)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return fallback
+    path = raw
+    if "://" in raw:
+        parts = raw.split("/", 3)
+        path = "/" + parts[3] if len(parts) > 3 else "/"
+    path = path.split("?", 1)[0].split("#", 1)[0]
+    first_seg = path.strip("/").split("/", 1)[0].lower()
+    if not first_seg:
+        return fallback
+    return URL_LOCALE_TO_LANG.get(first_seg, fallback)
 
 
 def _micros_to_usd(val: Any) -> float | None:
@@ -1353,6 +1420,7 @@ def enrich_gsc_opportunities(
     expand_top: int = 0,
     geo: str = "US",
     lang: str = "en",
+    auto_lang: bool = False,
     network: str = "GOOGLE_SEARCH",
     cache: KeywordCache | None = None,
     use_cache: bool = True,
@@ -1367,23 +1435,48 @@ def enrich_gsc_opportunities(
     candidates.sort(key=lambda x: (x["impressions"], x["clicks"]), reverse=True)
     selected = candidates[: max(1, int(top_n))]
 
-    metrics_resp = fetch_keyword_metrics(
-        client,
-        [q["query"] for q in selected],
-        geo=geo,
-        lang=lang,
-        network=network,
-        cache=cache,
-        use_cache=use_cache,
-    )
-    by_input = {
-        str(item.get("inputKeyword") or item.get("keyword") or "").lower(): item
-        for item in metrics_resp["keywords"]
-    }
+    # Group candidates by target language (single lang unless auto_lang=True)
+    grouped_queries: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for q in selected:
+        q_lang = detect_locale_from_url(q["page"], fallback=lang) if auto_lang else lang
+        grouped_queries[q_lang].append(q)
+
+    by_lang_kw: dict[tuple[str, str], dict[str, Any]] = {}
+    total_cache_hits = 0
+    total_api_queried = 0
+    precisions: list[str] = []
+    langs_queried: list[str] = []
+
+    for q_lang, grp in grouped_queries.items():
+        langs_queried.append(q_lang)
+        metrics_resp = fetch_keyword_metrics(
+            client,
+            [q["query"] for q in grp],
+            geo=geo,
+            lang=q_lang,
+            network=network,
+            cache=cache,
+            use_cache=use_cache,
+        )
+        total_cache_hits += int(metrics_resp.get("cacheHits") or 0)
+        total_api_queried += int(metrics_resp.get("apiQueried") or 0)
+        precisions.append(str(metrics_resp.get("precision") or "unknown"))
+        for item in metrics_resp["keywords"]:
+            kw_key = str(item.get("inputKeyword") or item.get("keyword") or "").lower()
+            if kw_key:
+                by_lang_kw[(q_lang, kw_key)] = item
+
+    if "exact" in precisions:
+        merged_precision = "exact"
+    elif "bucketed" in precisions:
+        merged_precision = "bucketed"
+    else:
+        merged_precision = "unknown"
 
     enriched_rows: list[dict[str, Any]] = []
     for q in selected:
-        m = by_input.get(q["query"].lower(), {})
+        q_lang = detect_locale_from_url(q["page"], fallback=lang) if auto_lang else lang
+        m = by_lang_kw.get((q_lang, q["query"].lower()), {})
         vol = int(m.get("avgMonthlySearches") or 0)
         cpc_mid = m.get("cpcMidUsd")
         pos = float(q["position"])
@@ -1399,6 +1492,7 @@ def enrich_gsc_opportunities(
         enriched_rows.append({
             "query": q["query"],
             "page": q["page"],
+            "queryLang": q_lang,
             "gscClicks": q["clicks"],
             "gscImpressions": q["impressions"],
             "gscCtrPct": q["ctrPct"],
@@ -1422,25 +1516,57 @@ def enrich_gsc_opportunities(
 
     content_gaps: list[dict[str, Any]] = []
     if expand_top > 0 and enriched_rows:
-        seed_kws = [r["query"] for r in enriched_rows[: min(int(expand_top), MAX_IDEAS_SEEDS)]]
-        ideas_resp = fetch_keyword_ideas(
-            client,
-            seeds=seed_kws,
-            geo=geo,
-            lang=lang,
-            network=network,
-            limit=100,
-            cache=cache,
-            use_cache=use_cache,
-        )
         existing_set = set(all_queries.keys())
-        for item in ideas_resp["keywords"]:
-            norm = " ".join(str(item.get("keyword") or "").lower().split())
-            if not norm or norm in existing_set:
+        seen_gap_keys: set[tuple[str, str]] = set()
+        if auto_lang:
+            # Expand up to expand_top seeds per language for top 3 languages by best opportunityScore
+            lang_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for row in enriched_rows:
+                if len(row["query"]) <= 80:
+                    lang_buckets[row["queryLang"]].append(row)
+            ranked_langs = sorted(
+                lang_buckets.keys(),
+                key=lambda lg: (
+                    max(r["opportunityScore"] for r in lang_buckets[lg]),
+                    sum(r["gscImpressions"] for r in lang_buckets[lg]),
+                ),
+                reverse=True,
+            )[:3]
+            expand_plan = [
+                (lg, [r["query"] for r in lang_buckets[lg][: min(int(expand_top), MAX_IDEAS_SEEDS)]])
+                for lg in ranked_langs
+            ]
+        else:
+            seeds = [r["query"] for r in enriched_rows if len(r["query"]) <= 80][: min(int(expand_top), MAX_IDEAS_SEEDS)]
+            expand_plan = [(lang, seeds)] if seeds else []
+
+        for grp_lang, seed_kws in expand_plan:
+            if not seed_kws:
                 continue
-            if int(item.get("avgMonthlySearches") or 0) <= 0:
-                continue
-            content_gaps.append(item)
+            ideas_resp = fetch_keyword_ideas(
+                client,
+                seeds=seed_kws,
+                geo=geo,
+                lang=grp_lang,
+                network=network,
+                limit=100,
+                cache=cache,
+                use_cache=use_cache,
+            )
+            for item in ideas_resp["keywords"]:
+                norm = " ".join(str(item.get("keyword") or "").lower().split())
+                if not norm or norm in existing_set or (grp_lang, norm) in seen_gap_keys:
+                    continue
+                if int(item.get("avgMonthlySearches") or 0) <= 0:
+                    continue
+                seen_gap_keys.add((grp_lang, norm))
+                gap_row = dict(item)
+                gap_row["queryLang"] = grp_lang
+                content_gaps.append(gap_row)
+        content_gaps.sort(
+            key=lambda r: (int(r.get("avgMonthlySearches") or 0), float(r.get("cpcMidUsd") or 0.0)),
+            reverse=True,
+        )
         content_gaps = content_gaps[:30]
 
     return {
@@ -1455,9 +1581,11 @@ def enrich_gsc_opportunities(
         },
         "geo": geo,
         "lang": lang,
-        "precision": metrics_resp["precision"],
-        "cacheHits": metrics_resp["cacheHits"],
-        "apiQueried": metrics_resp["apiQueried"],
+        "autoLang": bool(auto_lang),
+        "langsQueried": langs_queried,
+        "precision": merged_precision,
+        "cacheHits": total_cache_hits,
+        "apiQueried": total_api_queried,
         "totalMatchedCandidates": len(candidates),
         "enrichedCount": len(enriched_rows),
         "opportunities": enriched_rows,
@@ -1614,39 +1742,73 @@ def format_enrich_gsc_markdown(payload: dict[str, Any]) -> str:
     gaps = payload.get("contentGaps") or []
     dr = meta.get("dateRange") or {}
     prop = meta.get("property") or Path(str(meta.get("sourceFile") or "gsc.json")).name
+    auto_lang = bool(payload.get("autoLang"))
+    lang_label = (
+        f"auto({','.join(payload.get('langsQueried') or [str(payload.get('lang') or '')])})"
+        if auto_lang
+        else str(payload.get("lang") or "")
+    )
 
     lines = [
         f"# GSC × Google Ads SEO Opportunity Brief: `{prop}`",
         "",
-        f"- **GSC Period**: `{dr.get('start', '?')} → {dr.get('end', '?')}` | **Geo/Lang**: `{payload.get('geo')}/{payload.get('lang')}` | **Precision**: `{payload.get('precision')}`",
+        f"- **GSC Period**: `{dr.get('start', '?')} → {dr.get('end', '?')}` | **Geo/Lang**: `{payload.get('geo')}/{lang_label}` | **Precision**: `{payload.get('precision')}`",
         f"- **Filter**: Pos `{flt.get('minPosition')}–{flt.get('maxPosition')}`, Impr ≥ `{flt.get('minImpressions')}` | **Matched**: `{payload.get('totalMatchedCandidates')}` → Enriched `{payload.get('enrichedCount')}` (Cache Hits `{payload.get('cacheHits')}`, API `{payload.get('apiQueried')}`)",
         "",
         "## Prioritized Striking Distance Opportunities",
         "",
-        "| # | Query | Page | Pos | GSC Impr (Clicks) | Ads Avg/mo | CPC | 3m Trend | 建议动作 |",
-        "|---:|---|---|---:|---:|---:|---|---:|---|",
     ]
-    for i, r in enumerate(opps[:30], 1):
-        lines.append(
-            f"| {i} | `{r['query']}` | `{_short_path(r['page'])}` | {r['gscPosition']:.1f} "
-            f"| {r['gscImpressions']:,} ({r['gscClicks']:,}) | **{r['avgMonthlySearches']:,}** "
-            f"| {_fmt_cpc(r.get('cpcLowUsd'), r.get('cpcHighUsd'))} | {_fmt_trend(r.get('trend3mPct'))} | {r['recommendedAction']} |"
-        )
+    if auto_lang:
+        lines += [
+            "| # | Query | Page | Lang | Pos | GSC Impr (Clicks) | Ads Avg/mo | CPC | 3m Trend | 建议动作 |",
+            "|---:|---|---|---|---:|---:|---:|---|---:|---|",
+        ]
+        for i, r in enumerate(opps[:30], 1):
+            lines.append(
+                f"| {i} | `{r['query']}` | `{_short_path(r['page'])}` | `{r.get('queryLang', '')}` | {r['gscPosition']:.1f} "
+                f"| {r['gscImpressions']:,} ({r['gscClicks']:,}) | **{r['avgMonthlySearches']:,}** "
+                f"| {_fmt_cpc(r.get('cpcLowUsd'), r.get('cpcHighUsd'))} | {_fmt_trend(r.get('trend3mPct'))} | {r['recommendedAction']} |"
+            )
+    else:
+        lines += [
+            "| # | Query | Page | Pos | GSC Impr (Clicks) | Ads Avg/mo | CPC | 3m Trend | 建议动作 |",
+            "|---:|---|---|---:|---:|---:|---|---:|---|",
+        ]
+        for i, r in enumerate(opps[:30], 1):
+            lines.append(
+                f"| {i} | `{r['query']}` | `{_short_path(r['page'])}` | {r['gscPosition']:.1f} "
+                f"| {r['gscImpressions']:,} ({r['gscClicks']:,}) | **{r['avgMonthlySearches']:,}** "
+                f"| {_fmt_cpc(r.get('cpcLowUsd'), r.get('cpcHighUsd'))} | {_fmt_trend(r.get('trend3mPct'))} | {r['recommendedAction']} |"
+            )
 
     if gaps:
         lines += [
             "",
             f"## Missing Related Keywords (Content Gaps Not in GSC, Top {min(len(gaps), 20)})",
             "",
-            "| Keyword | Ads Avg/mo | CompIdx | CPC | 3m Trend |",
-            "|---|---:|---:|---|---:|",
         ]
-        for g in gaps[:20]:
-            ci = "—" if g.get("competitionIndex") is None else str(g["competitionIndex"])
-            lines.append(
-                f"| `{g['keyword']}` | {int(g.get('avgMonthlySearches') or 0):,} | {ci} "
-                f"| {_fmt_cpc(g.get('cpcLowUsd'), g.get('cpcHighUsd'))} | {_fmt_trend(g.get('trend3mPct'))} |"
-            )
+        if auto_lang:
+            lines += [
+                "| Keyword | Lang | Ads Avg/mo | CompIdx | CPC | 3m Trend |",
+                "|---|---|---:|---:|---|---:|",
+            ]
+            for g in gaps[:20]:
+                ci = "—" if g.get("competitionIndex") is None else str(g["competitionIndex"])
+                lines.append(
+                    f"| `{g['keyword']}` | `{g.get('queryLang', '')}` | {int(g.get('avgMonthlySearches') or 0):,} | {ci} "
+                    f"| {_fmt_cpc(g.get('cpcLowUsd'), g.get('cpcHighUsd'))} | {_fmt_trend(g.get('trend3mPct'))} |"
+                )
+        else:
+            lines += [
+                "| Keyword | Ads Avg/mo | CompIdx | CPC | 3m Trend |",
+                "|---|---:|---:|---|---:|",
+            ]
+            for g in gaps[:20]:
+                ci = "—" if g.get("competitionIndex") is None else str(g["competitionIndex"])
+                lines.append(
+                    f"| `{g['keyword']}` | {int(g.get('avgMonthlySearches') or 0):,} | {ci} "
+                    f"| {_fmt_cpc(g.get('cpcLowUsd'), g.get('cpcHighUsd'))} | {_fmt_trend(g.get('trend3mPct'))} |"
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -1836,7 +1998,13 @@ def cmd_enrich_gsc(args: argparse.Namespace) -> int:
     else:
         raise AdsKeywordError("请提供 --gsc <gsc.json> 或 --repo <site_repo_path>。")
 
-    geo = args.geo if args.geo is not None else cfg["default_geo"]
+    auto_lang = bool(getattr(args, "auto_lang", False))
+    if args.geo is not None:
+        geo = args.geo
+    elif auto_lang:
+        geo = "ALL"
+    else:
+        geo = cfg["default_geo"]
     lang = args.lang if args.lang is not None else cfg["default_lang"]
     payload = enrich_gsc_opportunities(
         client,
@@ -1848,6 +2016,7 @@ def cmd_enrich_gsc(args: argparse.Namespace) -> int:
         expand_top=args.expand_top,
         geo=geo,
         lang=lang,
+        auto_lang=auto_lang,
         network=args.network,
         cache=cache,
         use_cache=not args.no_cache,
@@ -1924,6 +2093,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gsc.add_argument("--min-impressions", type=int, default=20, help="Min GSC impressions (default 20)")
     p_gsc.add_argument("--top", type=int, default=50, help="Max GSC queries to enrich (default 50)")
     p_gsc.add_argument("--expand-top", type=int, default=0, help="Expand top N queries via generateKeywordIdeas to find missing content gaps (default 0)")
+    p_gsc.add_argument("--auto-lang", action="store_true", help="Auto-detect page locale from URL prefix (e.g. /es, /fr, /ar, /tw) and query each group in its own language (defaults --geo to ALL unless explicitly set)")
     p_gsc.add_argument("--out-json", default=None)
     p_gsc.add_argument("--out-md", default=None)
     p_gsc.add_argument("--format", choices=("markdown", "json"), default="markdown")
