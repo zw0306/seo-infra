@@ -8,6 +8,11 @@ sites.local.json
 google-ads.json
 google-ads.local.json
 token_ads.json
+cloudflare.json
+cloudflare.local.json
+google-gsc-oauth.json
+client_secret*.json
+*.pickle
 revenue.json
 revenue.local.json
 portfolio.html

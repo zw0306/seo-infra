@@ -1,0 +1,5 @@
+{
+  "_comment": "复制到本机私有路径 ~/.config/site-ops/cloudflare.json 使用（严禁提交到任何 Git 仓库，seo-infra 为公开仓库）。建议 Token 权限：All zones 下 Zone:Edit + DNS:Edit（如需自动绑 Cloudflare Pages 自定义域名，再加 Account -> Cloudflare Pages:Edit）。完成后执行 chmod 600 ~/.config/site-ops/cloudflare.json。",
+  "account_id": "your_cloudflare_account_id",
+  "api_token": "your_cloudflare_api_token"
+}

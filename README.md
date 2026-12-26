@@ -11,6 +11,7 @@ SEO 报表基础设施仓库，集中管理所有项目通用的 SEO 周报自�
 scripts/
   check_google_status.py      # Google Search Status Dashboard 算法窗口精准判别（区分 Preannounced / Rolling out / Stabilizing / Clear）
   ga4_admin_provision.py      # GA4 Admin API (REST v1beta) 幂等建站/配置同步/MP 密钥工具（audit/init/sync/create-mp-secret，默认 dry-run）
+  gsc_domain_onboard.py       # Cloudflare DNS + Google Site Verification + GSC 全自动闭环接入（auth/check/status/onboard，默认 dry-run，自动授 SA Owner）
   google_ads_keywords.py      # Google Ads Keyword Planner API (REST v26) 按需拓词 / 月搜趋势 / GSC 机会词加权（30天 SQLite 缓存 + 1 QPS 节流）
   google_weekly_fetch.py      # 原生纯 REST Google API 采集器（GSC overall + generativeAi[web/webMultimodal] / URL Inspection / GA4 / PSI，零上游 CLI 依赖）
   ga4_ops_query.py            # GA4 Data API REST 只读多维查询（设备/渠道/国家/AI来源/核心漏斗/互推CTR/A/B实验）
@@ -28,6 +29,7 @@ config/
   ga4-templates.json          # 按站型分档的 GA4 通用初始化/同步模板（公开仓零真站信息；单站自定义放 ~/.config/site-ops/sites.json）
 tests/
   test_ga4_admin_provision.py # GA4 Admin 幂等配置与安全脱敏单元测试
+  test_gsc_domain_onboard.py  # Cloudflare DNS + Site Verification + GSC 自动接入单元测试
   test_google_ads_keywords.py # Google Ads 关键词工具（缓存/限流/拓词/GSC 联动）单元测试
   test_google_weekly_fetch.py # 原生 Google REST 采集器与 GSC Generative AI 报表集成单元测试
   test_seo_gate.py            # 上线前 SEO 红绿灯门禁单元测试
@@ -35,6 +37,7 @@ tests/
   test_site_registry.py       # 站群注册表与一致性巡检单元测试
   test_portfolio_dashboard.py # 跨站总览页生成器单元测试
 sites.example.json            # 私有站点注册表模板（复制到 ~/.config/site-ops/sites.json，勿提交真站数据）
+cloudflare.example.json       # 私有 Cloudflare API 配置模板（复制到 ~/.config/site-ops/cloudflare.json，勿提交真 Token）
 google-ads.example.json       # 私有 Google Ads 配置模板（复制到 ~/.config/site-ops/google-ads.json，勿提交真账号与 token）
 revenue.example.json          # 私有手动收入台账模板（可选，复制到 ~/.config/site-ops/revenue.json）
 ```
@@ -248,6 +251,26 @@ python3 scripts/ga4_admin_provision.py sync --site example.org --pack ab_experim
 
 # 4. 为付费/混合站创建 GA4_API_SECRET 并无代理直推 Cloudflare Pages（不落盘、不打印明文）
 python3 scripts/ga4_admin_provision.py create-mp-secret --site example.org --push-cf-pages example-pages --apply
+```
+
+### Cloudflare DNS + Google Site Verification + GSC 全自动接入（`gsc_domain_onboard.py`）
+
+纯 REST 零新依赖（Cloudflare 请求默认无代理），将「确保 Cloudflare Zone（可选绑 Pages 域名，绝不写冲突的 VPS `A` 记录）→ 写谷歌验证 TXT → DoH 传播预检 → Google 所有权验证 → 自动给 `claude-seo` Service Account 授 Verified Owner → 绑定 `sc-domain:` 并提交 `/sitemap.xml` → 回写 `google-api.json`」串为单条幂等命令（默认 `--dry-run`，加 `--apply` 生效）：
+
+```bash
+# 0. 首次准备私有 Cloudflare 配置与一次性浏览器 OAuth 登录（自动复用 google-ads 的 client_id/secret，存 0600 JSON，不用 pickle）
+cp cloudflare.example.json ~/.config/site-ops/cloudflare.json && chmod 600 ~/.config/site-ops/cloudflare.json
+python3 scripts/gsc_domain_onboard.py auth
+
+# 1. 前置连通性体检（Cloudflare Token / Site Verification / Search Console / 自动授权 SA）
+python3 scripts/gsc_domain_onboard.py check
+
+# 2. 新站域名全自动接入（先 dry-run 预览，确认后追加 --apply 执行；可选 --pages-project 顺带绑 Pages 自定义域名）
+python3 scripts/gsc_domain_onboard.py onboard --domain example.org --pages-project example-pages --ga4-archetype free-tool-adsense
+python3 scripts/gsc_domain_onboard.py onboard --domain example.org --pages-project example-pages --ga4-archetype free-tool-adsense --apply
+
+# 3. 查看某域名的 CF Zone / TXT / 验证与 GSC 收录状态（只读）
+python3 scripts/gsc_domain_onboard.py status --domain example.org
 ```
 
 ### 统一站点注册表与只读一致性巡检（`site_registry.py`）
