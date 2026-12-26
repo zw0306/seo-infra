@@ -10,6 +10,7 @@ SEO 报表基础设施仓库，集中管理所有项目通用的 SEO 周报自�
   seo-monitor-core.yml      # SEO 异常健康监控与告警（Reusable Workflow）
 scripts/
   check_google_status.py      # Google Search Status Dashboard 算法窗口精准判别（区分 Preannounced / Rolling out / Stabilizing / Clear）
+  ga4_admin_provision.py      # GA4 Admin API (REST v1beta) 幂等建站/配置同步/MP 密钥工具（audit/init/sync/create-mp-secret，默认 dry-run）
   google_ads_keywords.py      # Google Ads Keyword Planner API (REST v26) 按需拓词 / 月搜趋势 / GSC 机会词加权（30天 SQLite 缓存 + 1 QPS 节流）
   google_weekly_fetch.py      # 原生纯 REST Google API 采集器（GSC overall + generativeAi[web/webMultimodal] / URL Inspection / GA4 / PSI，零上游 CLI 依赖）
   ga4_ops_query.py            # GA4 Data API REST 只读多维查询（设备/渠道/国家/AI来源/核心漏斗/互推CTR/A/B实验）
@@ -23,7 +24,10 @@ scripts/
   generate_weekly_markdown.py # 语义聚类深度周报生成（支持 CTR 异常词、GSC Generative AI 与 GA4 精细化运营章节）
   fetch_bing.py               # Bing Webmaster Tools 数据拉取
   report_bing.py              # Bing SEO 月报生成（含 GSC 双引擎对比）
+config/
+  ga4-templates.json          # 按站型分档的 GA4 通用初始化/同步模板（公开仓零真站信息；单站自定义放 ~/.config/site-ops/sites.json）
 tests/
+  test_ga4_admin_provision.py # GA4 Admin 幂等配置与安全脱敏单元测试
   test_google_ads_keywords.py # Google Ads 关键词工具（缓存/限流/拓词/GSC 联动）单元测试
   test_google_weekly_fetch.py # 原生 Google REST 采集器与 GSC Generative AI 报表集成单元测试
   test_seo_gate.py            # 上线前 SEO 红绿灯门禁单元测试
@@ -226,6 +230,24 @@ python3 scripts/google_ads_keywords.py enrich-gsc --repo /path/to/your-site --mi
 # 本地按需直查（自动复用 ~/.config/claude-seo/google-api.json）
 python3 scripts/ga4_ops_query.py --site krillion-game.app --report daily-brief --days 7
 python3 scripts/ops_log_reminders.py --repo-dir /path/to/your-site --format telegram
+```
+
+### GA4 Admin 自动化配置与站型模板（`ga4_admin_provision.py` & `config/ga4-templates.json`）
+
+基于纯 REST `v1beta`（零新依赖），复用 `~/.config/claude-seo/google-api.json` 与 `~/.config/site-ops/sites.json` 双文件台账，默认 **`--dry-run` 只预览不写入**，显式加 `--apply` 才执行；Measurement Protocol 密钥永不写入任何本地 JSON 文件（支持无代理直推 Cloudflare Pages/Workers Secret）：
+
+```bash
+# 1. 全站群只读体检（核查数据留存期、Web 流、MP 密钥数量、关键事件与自定义维度缺口）
+python3 scripts/ga4_admin_provision.py audit
+
+# 2. 新站 6 步幂等初始化（先 dry-run 预览，确认后追加 --apply 建 Property/Web 流/14个月留存/模板事件与维度并回写台账）
+python3 scripts/ga4_admin_provision.py init --domain example.org --archetype free-tool-adsense --repo /path/to/repo --stack astro-cf
+
+# 3. 老站补关键事件 / 开 A/B 实验维度 / 补齐 14 个月留存（默认 dry-run，加 --apply 生效）
+python3 scripts/ga4_admin_provision.py sync --site example.org --pack ab_experiment --add-key-event tool_export --apply
+
+# 4. 为付费/混合站创建 GA4_API_SECRET 并无代理直推 Cloudflare Pages（不落盘、不打印明文）
+python3 scripts/ga4_admin_provision.py create-mp-secret --site example.org --push-cf-pages example-pages --apply
 ```
 
 ### 统一站点注册表与只读一致性巡检（`site_registry.py`）

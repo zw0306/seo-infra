@@ -68,6 +68,9 @@
         "seo-monitor.yml"
       ],
       "goal_event": "tool_complete",
+      "ga4_key_events": [
+        "tool_complete"
+      ],
       "funnel_steps": [
         "page_view",
         "tool_start",

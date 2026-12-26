@@ -1,0 +1,166 @@
+{
+  "_comment": "Generic GA4 Admin provisioning templates by site archetype (public repo — NEVER add real site domains, property IDs, or secrets here; site-specific overrides belong in ~/.config/site-ops/sites.json).",
+  "version": 1,
+  "defaults": {
+    "time_zone": "Asia/Shanghai",
+    "currency_code": "USD",
+    "event_data_retention": "FOURTEEN_MONTHS",
+    "reset_user_data_on_new_activity": true,
+    "key_event_counting_method": "ONCE_PER_EVENT",
+    "max_key_events": 30,
+    "max_event_custom_dimensions": 50
+  },
+  "packs": {
+    "ab_experiment": {
+      "description": "Standard A/B experiment exposure dimensions (site-daily-ops)",
+      "key_events": [],
+      "custom_dimensions": [
+        {
+          "parameterName": "experiment",
+          "displayName": "experiment",
+          "description": "A/B experiment key identifier",
+          "scope": "EVENT"
+        },
+        {
+          "parameterName": "variant",
+          "displayName": "variant",
+          "description": "A/B experiment assigned variant arm",
+          "scope": "EVENT"
+        }
+      ]
+    },
+    "pro_billing": {
+      "description": "Hybrid / Pro paywall & checkout attribution dimensions",
+      "key_events": [
+        "purchase"
+      ],
+      "custom_dimensions": [
+        {
+          "parameterName": "pro_source",
+          "displayName": "pro_source",
+          "description": "Pro paywall trigger entry source",
+          "scope": "EVENT"
+        },
+        {
+          "parameterName": "pro_tier",
+          "displayName": "pro_tier",
+          "description": "Selected or purchased Pro tier/plan",
+          "scope": "EVENT"
+        },
+        {
+          "parameterName": "pro_experiment",
+          "displayName": "pro_experiment",
+          "description": "Pro pricing or paywall experiment arm",
+          "scope": "EVENT"
+        }
+      ],
+      "needs_mp_secret": true
+    },
+    "saas_billing": {
+      "description": "Standard SaaS signup & checkout key events",
+      "key_events": [
+        "sign_up",
+        "begin_checkout",
+        "purchase"
+      ],
+      "custom_dimensions": [],
+      "needs_mp_secret": true
+    },
+    "pwa_attribution": {
+      "description": "Optional PWA install prompt attribution dimensions",
+      "key_events": [
+        "pwa_app_installed"
+      ],
+      "custom_dimensions": [
+        {
+          "parameterName": "trigger_reason",
+          "displayName": "trigger_reason",
+          "description": "Why the PWA install prompt was triggered",
+          "scope": "EVENT"
+        },
+        {
+          "parameterName": "platform",
+          "displayName": "platform",
+          "description": "Client platform for PWA install flow",
+          "scope": "EVENT"
+        }
+      ]
+    }
+  },
+  "archetypes": {
+    "free-game-adsense": {
+      "description": "Track A: Free browser game monetized via AdSense / cross-promo",
+      "industry_category": "GAMES",
+      "default_goal_event": "game_complete",
+      "default_key_events": [
+        "game_complete",
+        "play_again"
+      ],
+      "default_custom_dimensions": [],
+      "recommended_packs": [],
+      "needs_mp_secret": false
+    },
+    "hybrid-game-adsense-pro": {
+      "description": "Hybrid Track: Free browser game with AdSense + optional Pro pass",
+      "industry_category": "GAMES",
+      "default_goal_event": "game_complete",
+      "default_key_events": [
+        "game_complete",
+        "play_again",
+        "purchase"
+      ],
+      "default_custom_dimensions": [],
+      "recommended_packs": [
+        "pro_billing"
+      ],
+      "needs_mp_secret": true
+    },
+    "free-quiz-adsense": {
+      "description": "Track A: Interactive quiz / personality test monetized via AdSense",
+      "industry_category": "ARTS_AND_ENTERTAINMENT",
+      "default_goal_event": "quiz_complete",
+      "default_key_events": [
+        "quiz_complete",
+        "share"
+      ],
+      "default_custom_dimensions": [],
+      "recommended_packs": [],
+      "needs_mp_secret": false
+    },
+    "free-tool-adsense": {
+      "description": "Track A: Free online utility / asset library monetized via AdSense / affiliate",
+      "industry_category": "TECHNOLOGY",
+      "default_goal_event": "tool_complete",
+      "default_key_events": [
+        "tool_complete"
+      ],
+      "default_custom_dimensions": [],
+      "recommended_packs": [],
+      "needs_mp_secret": false
+    },
+    "paid-saas-subscription": {
+      "description": "Track B: Paid / subscription AI tool or SaaS with server-side webhook reporting",
+      "industry_category": "TECHNOLOGY",
+      "default_goal_event": "sign_up",
+      "default_key_events": [
+        "sign_up",
+        "begin_checkout",
+        "purchase"
+      ],
+      "default_custom_dimensions": [],
+      "recommended_packs": [
+        "saas_billing"
+      ],
+      "needs_mp_secret": true
+    },
+    "content-wiki-adsense": {
+      "description": "Track A: Guide / wiki / reference content site monetized via AdSense",
+      "industry_category": "REFERENCE",
+      "default_goal_event": "page_view",
+      "default_key_events": [],
+      "default_custom_dimensions": [],
+      "recommended_packs": [],
+      "needs_mp_secret": false
+    }
+  }
+}
